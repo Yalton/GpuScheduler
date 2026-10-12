@@ -1,0 +1,355 @@
+# gpusched: design
+
+Status: approved by the owner on 2026-10-12 (bead gpusched-72u). Decisions:
+Go, idle stop after 30 minutes, and the Ancilla gateway left alone.
+
+gpusched is a small reverse proxy that sits in front of every service that uses
+a GPU. It starts a service only when its VRAM fits. If the VRAM does not fit,
+it unloads idle services, least recently used first. If that is still not
+enough, the request waits in a queue. It never interrupts a running job.
+
+It must be setup-agnostic. Someone with their own inference server writes one
+config file listing their GPU services, runs one container, and points their
+clients at it. mlbox is the first deployment and the test bed. Nothing about
+mlbox, Traefik or Sablier is built into the program.
+
+## 1. Why: the numbers
+
+Measured on mlbox's RTX 4090 (24 564 MiB) on 2026-10-12, one service at a
+time, sampling nvidia-smi every 1 s (bead gpusched-419). A resident process
+(advbot oracle) holds 592 MiB permanently.
+
+| Service | Peak MiB | Held after job, MiB | Gives VRAM back while running | Cold start + first load |
+|---|---|---|---|---|
+| ComfyUI / Wan2.2 TI2V-5B (`--lowvram`) | 23 056 | 17 170 | no; `POST /free` drops it to 526 | 15 s + in job |
+| ACE-Step XL + 4B LM | 18 356 | 10 394 | no | 30 s + about 55 s |
+| Ollama qwen3:14b (32k context) | 14 328 | 14 328 | yes, keep_alive 3 min | about 9 s |
+| Whisper large-v3, batch 8 | 5 460 | 4 212 | yes, after 300 s idle | 10 s + about 3 s |
+| A1111 SD 1.5 (`--medvram`) | 2 874 | 506 | yes, right after each job | 20 s |
+| Speaker diarization (pyannote + ECAPA) | 2 564 | 2 564 | no | 15 s |
+| Kokoro-82M | 1 258 | 1 258 | no | 20 s |
+| Ollama mxbai-embed-large | 1 020 | 1 020 | yes, keep_alive 3 min | about 1 s |
+
+What the numbers show:
+
+- Contention is certain, not occasional. Wan plus any other big service does
+  not fit (Wan + Whisper = 28.5 GB), and neither does ACE-Step + qwen3:14b
+  (32.7 GB). Today Sablier starts each of these on its first request with no
+  VRAM check, and keeps it for 30 minutes after its last request.
+- Half the services keep their VRAM until stopped. That is fine for a
+  scheduler, as long as it can take the VRAM back once their job is done.
+- Peaks are short. The 30 s VRAM log saw Wan at 17 GB, not 23 GB. Admission
+  has to use the peak, and footprint learning has to sample fast (section 6).
+- Cold starts range from about 1 s (Ollama) to about 90 s (ACE-Step). An
+  eviction has a real cost, so services stay loaded for as long as nothing
+  else needs the room.
+
+The week of VRAM logging (gpusched-0nc, ready 2026-10-19) will show how often
+these collisions happen in practice. It is no longer needed to decide whether
+to build this.
+
+## 2. Options considered
+
+**(a) llama-swap.** It swaps model servers based on the OpenAI `model` field,
+supports exclusive groups and TTL unloads, and can run `docker run`. Rejected
+because it routes on `model`, so it cannot front ComfyUI, A1111 or their web
+UIs. Its groups also say which services may run together, not how much VRAM
+each one needs, so on another person's GPU the groups would have to be
+redesigned by hand.
+
+**(b) A small custom broker that replaces Sablier for GPU services.** Chosen.
+It does VRAM-based admission for any HTTP service, web UIs included, with one
+config file. It is a modest amount of code (estimate 2 000 to 3 000 lines of
+Go).
+
+**(c) Hybrid: llama-swap for APIs plus Sablier with a "one big service at a
+time" rule.** Rejected. It means two schedulers that cannot see each other's
+VRAM, and the Sablier half is specific to mlbox, which fails the portability
+requirement.
+
+**The existing Ancilla GPU admission gateway (:11436).** This is a Go binary
+(source not on mlbox) in front of Ollama only. It has foreground and
+background tokens and a waiter queue, and it opens its gate when Ollama has
+no model loaded. It does not read VRAM. It is not a starting point for
+gpusched, because it knows only Ollama's API, but it can stay: see section 9.
+
+## 3. Architecture
+
+```
+clients ──> gpusched (one listener per service, same ports as today)
+               │  admission + queue + eviction
+               ├──> lifecycle drivers: docker | compose | systemd | command | none
+               ├──> NVML: free VRAM, per-process VRAM, sampled 1-4 Hz
+               └──> upstream services (containers on a private network / loopback)
+```
+
+- One process, written in Go and shipped as one static binary plus a
+  container image. It needs the NVIDIA driver's `libnvidia-ml.so` (NVML,
+  loaded at runtime), and the Docker socket if it uses the docker or compose
+  drivers.
+- Each service gets its own listen address, so existing URLs keep working: on
+  mlbox, `:8001` stays Whisper and `:8188` stays ComfyUI.
+- The proxy is a normal HTTP reverse proxy with streaming responses (SSE and
+  ndjson) and WebSocket passthrough, so web UIs work through it.
+- State is in memory. Learned footprints and LRU history are saved to one
+  JSON file so they survive restarts.
+- On startup, and every few seconds afterwards, gpusched reconciles with
+  reality: which containers are running, which PIDs hold VRAM, and which
+  models Ollama has loaded. If gpusched restarts, the services keep running
+  and gpusched picks up where they are.
+
+## 4. Service config
+
+One YAML file. Everything about a particular host lives here.
+
+```yaml
+gpu:
+  index: 0                  # NVML device
+  reserve_mib: 512          # always keep this much free
+  sample_hz: 2              # 4 while any job runs
+
+defaults:
+  queue_timeout: 120s       # how long a request may wait for VRAM
+  idle_stop_after: 30m      # stop an idle service even without pressure (0 = never)
+
+services:
+  whisper:
+    listen: ":8001"
+    upstream: "http://whisper-api:8000"
+    lifecycle: { driver: docker, container: whisper-api }
+    ready: { path: /docs }              # poll until 200 after start
+    vram_mib: 5500                      # optional: floor and initial guess; learned value wins if higher
+    priority: interactive               # interactive | batch
+    queue_timeout: 35s                  # SlopSuite polls about 40 s
+
+  comfyui:
+    listen: ":8188"
+    upstream: "http://wan22-comfyui:8188"
+    lifecycle: { driver: docker, container: wan22-comfyui }
+    ready: { path: /system_stats }
+    vram_mib: 23500
+    priority: batch
+    busy:                               # job runs after the HTTP call returns
+      probe: { path: /queue, expr: '(.queue_running + .queue_pending) | length > 0' }
+    unload:                             # cheaper than stopping; stop is the fallback
+      - { http: { method: POST, path: /free, body: '{"unload_models":true,"free_memory":true}' } }
+      - stop
+
+  ollama:
+    listen: ":11434"
+    upstream: "http://127.0.0.1:11435"
+    lifecycle: { driver: none }         # always running; models are the unit
+    models:                             # matched on the request's "model" field
+      key: json:.model
+      unload: { http: { method: POST, path: /api/generate, body: '{"model":"{{.Model}}","keep_alive":0}' } }
+      loaded: { probe: { path: /api/ps, expr: '[.models[].name]' } }
+      vram_mib: { "qwen3:14b": 14400, "mxbai-embed-large": 1100 }
+```
+
+**Lifecycle drivers.**
+
+| Driver | Start | Stop | Notes |
+|---|---|---|---|
+| `docker` | `docker start` | `docker stop` | Container must already exist (created by compose or run) |
+| `compose` | `docker compose -f F up -d S` | `docker compose -f F stop S` | |
+| `systemd` | `systemctl start U` | `systemctl stop U` | System or `--user` units |
+| `command` | run `start` command | run `stop` command | Escape hatch for anything else |
+| `none` | already running | n/a | Only `unload` actions apply; used for Ollama, vLLM and similar |
+
+**Busy detection** decides when a job has finished. That is the moment its
+VRAM becomes reclaimable.
+
+- Default: the service is busy while any proxied request is in flight. This
+  covers synchronous APIs (Whisper, Kokoro, speaker, Ollama, A1111's
+  `/sdapi/v1/txt2img`).
+- `busy.probe`: for services that accept a job and return at once (ComfyUI,
+  ACE-Step). gpusched polls the endpoint while the service is loaded and
+  evaluates a jq expression (gojq) against the JSON response. A1111's
+  `/sdapi/v1/progress` works the same way, and also catches jobs started from
+  its web UI.
+- `busy.grace` (default 60 s): the service still counts as busy for this long
+  after its last request. This keeps a web UI user from losing their loaded
+  model between two clicks. Open WebSocket connections do not count as busy,
+  or a browser tab left open would pin the service forever.
+
+**VRAM attribution.** gpusched maps each NVML process to a service through its
+cgroup (`docker-<id>.scope`, container ID to name) for docker and compose, the
+unit's cgroup for systemd, or the PID tree for `command`. Ollama models use
+the size that `/api/ps` reports for each loaded model. VRAM used by processes
+that are not mapped to any service counts as "foreign": gpusched never
+touches it, but it does reduce what is free.
+
+## 5. Admission, eviction and queueing
+
+Definitions, per GPU:
+
+- `used(s)`: VRAM that service `s` holds now (from NVML).
+- `peak(s)`: the expected peak: max(learned peak, `vram_mib`).
+- `reserved(s)`: for a busy service, `max(peak(s), used(s))`; for an idle one,
+  `used(s)`.
+- `headroom = total − reserve_mib − foreign − Σ reserved(s)`.
+
+A request for service X (or Ollama model X) is admitted when
+`peak(X) − used(X) ≤ headroom`. Using the reservations rather than the NVML
+free value alone stops two jobs from both being admitted during the few
+seconds before either has allocated its memory.
+
+If X does not fit:
+
+1. Candidates for eviction: loaded services that are not busy, not past their
+   `busy.grace`, not pinned, and not X itself, in least-recently-used order.
+2. If unloading all candidates would make X fit, unload them in LRU order
+   until it fits. Each unload runs the service's `unload` actions in order.
+   gpusched waits until NVML confirms the VRAM is released (timeout 30 s),
+   then moves to the next action (`stop`). A failed unload is logged, and
+   that service is skipped for this round.
+3. Otherwise, the request joins the queue. It is re-checked whenever a
+   service finishes a job, an unload completes, or foreign VRAM drops.
+
+**Queue rules.**
+
+- Two classes: `interactive` before `batch`. The class comes from the service
+  config, and a client can lower its own request with `X-GPU-Priority: batch`.
+- Strict FIFO within a class. A request at the head of the queue that is
+  waiting for a busy service to finish blocks the requests behind it. This
+  prevents a stream of small Kokoro calls from starving a Wan job forever.
+- Exception (backfill): a request behind the head is admitted early if it fits
+  right now without evicting anything, and the head would still fit once the
+  busy services it is waiting for finish. That is, `peak(head) − used(head)`
+  must stay within the headroom left after the backfilled request, plus what
+  the busy services and idle candidates would release. Without the second
+  condition, a backfilled job could be busy at the moment the head's blocker
+  finishes, and the head would wait again.
+- Fairness: a batch request older than 10 minutes moves up to interactive.
+- A waiting request holds its client connection open. If it waits longer
+  than `queue_timeout`, gpusched answers `503` with `Retry-After` set to its
+  wait estimate, and does nothing to the service.
+- Requests to a service that is already loaded and fits are proxied
+  straight through. Sending several concurrent requests to one loaded service
+  is the service's own business (Whisper batches, ComfyUI queues jobs).
+
+**Requests that can never fit** (`peak(X) > total − reserve_mib − foreign`)
+are answered `507` at once, with the numbers in the body.
+
+**Idle stop.** An idle service is stopped after `idle_stop_after` even if no
+other service needs the room. This matches Sablier's 30 minutes today. Set it
+to `0` for services that should stay warm for as long as there is room.
+
+**Starting a service.** The service is first admitted, with the reservation
+`peak(X)`. Then gpusched starts it and polls `ready` (timeout:
+`start_timeout`, default 180 s). The original request is forwarded once it is
+ready. A start failure answers `502` and releases the reservation.
+
+## 6. Footprint learning
+
+- gpusched samples NVML per-process memory at `sample_hz` (2 Hz), and faster
+  (4 Hz) while any job is running. Even 1 Hz caught the Wan peak that the 30 s
+  log missed.
+- For each service (and Ollama model) it records the highest VRAM seen across
+  each job. The learned peak is the maximum over the last 20 jobs, so one
+  unusually large job raises it at once, and an old one stops counting after
+  20 jobs.
+- The config `vram_mib` is a floor and the initial guess. For an unknown
+  service with no `vram_mib`, the first request is admitted only when the GPU
+  has nothing else loaded and idle, so that its peak can be learned safely.
+- Learned values are saved to the state file and shown at `/status`. Nobody
+  has to hand-measure a table like the one in section 1.
+- If a job goes past its reservation and the GPU runs low, gpusched only logs
+  and raises the learned peak. It does not kill anything.
+
+## 7. Clients that skip gpusched
+
+VRAM held by anything gpusched does not front shows up as foreign, or as an
+Ollama model it did not load, and the arithmetic still holds. But the queue
+can only order the requests it sees. On mlbox several LAN hosts (.24, .126,
+.78 and .154) and the docker bridge call Ollama `:11434` directly today.
+The plan:
+
+- gpusched takes over the port clients already use (`:11434` for Ollama), and
+  Ollama moves to `127.0.0.1:11435`, so existing clients go through gpusched
+  without any change on their side.
+- Each GPU service listens only on a private docker network or loopback. Then
+  there is no way around gpusched.
+
+## 8. Endpoints and observability
+
+- `GET /status` (on an admin listener, default `127.0.0.1:9400`): GPU totals,
+  each service's state (stopped, starting, loaded-idle, busy, unloading),
+  used, peak and reserved VRAM, the queue with ages, and recent events.
+- `GET /metrics`: Prometheus metrics: queue length and wait time by service,
+  admissions, evictions, cold starts, start failures, and VRAM per service.
+- `POST /services/<name>/unload` and `/start`: manual control. `pin: true` in
+  the config keeps a service resident.
+- Every request carries an `X-GPU-Wait-Ms` response header, so clients and
+  logs show the time spent queued.
+- Structured JSON logs for each admission, eviction and unload, with the VRAM
+  numbers that decided it.
+
+## 9. Deployment on mlbox
+
+1. Run gpusched as a container on `sablier-net` (renamed later), with the
+   Docker socket, NVML, the config in `deploy/mlbox/gpusched.yaml`, and host
+   networking or published ports for each service's current port.
+2. Remove the Traefik routers and Sablier middlewares for the six GPU
+   services, so gpusched takes over ports 8001, 8880, 7860, 8188, 8002 and
+   8060. Sablier and Traefik stay up for anything that is not on the GPU.
+3. Ollama: move it to `127.0.0.1:11435` and point gpusched's `:11434` at it.
+   The Ancilla gateway is left alone: its config does not change, and it
+   keeps `:11436`, its tokens, and its upstream `127.0.0.1:11434`. That
+   address now reaches gpusched instead of Ollama directly.
+4. Rollback: stop gpusched and restore the previous Traefik `dynamic.yml` and
+   the Ollama port. Nothing in the services themselves changes.
+
+Check during rollout: Ancilla's gate opens only when Ollama has no model
+loaded, and behind gpusched it will see models come and go as gpusched
+unloads them. Watch its journal after the switch. If its gate stays closed,
+report it to the owner rather than changing the gateway.
+
+## 10. Overflow to another GPU (later, bead gpusched-48j)
+
+The config allows several `targets` per service, each with its own GPU or host
+(for example, Kokoro on mediabox's RTX 2070). The scheduler keeps a wait
+estimate per service (from the queue and recent job times). The overflow rule
+will be: when the estimated wait on the main target is over N seconds and a
+secondary target is healthy and fits, route the request there. Version 1
+supports one target per service and keeps the data structures ready for more.
+
+## 11. Quickstart for another host
+
+```bash
+# 1. Describe your GPU services (copy and edit an example)
+cp examples/single-gpu.yaml gpusched.yaml
+
+# 2. Run it
+docker run -d --name gpusched --gpus all \
+  -v /var/run/docker.sock:/var/run/docker.sock \
+  -v $PWD/gpusched.yaml:/etc/gpusched.yaml \
+  -v gpusched-state:/var/lib/gpusched \
+  --network host ghcr.io/<owner>/gpusched:latest
+
+# 3. Point clients at gpusched's listen ports instead of the services' ports
+curl localhost:9400/status
+```
+
+Leave `vram_mib` out at first: gpusched learns each service's peak on its
+first runs (section 6).
+
+## 12. Implementation plan (child beads)
+
+1. Skeleton: config loader and validation, per-service reverse proxy with
+   streaming and WebSocket, `/status`. Tests: config fixtures, a proxy test
+   against a fake upstream.
+2. NVML sampler and attribution (cgroup to container, systemd unit, PID
+   tree), with a fake NVML interface for tests.
+3. Lifecycle drivers: docker, compose, systemd, command, none, plus `ready`
+   polling.
+4. Scheduler core: reservations, admission, LRU eviction, priority queue,
+   backfill, aging and timeouts. Pure logic with no I/O, driven by a
+   simulated GPU in table tests that include the section 1 numbers.
+5. Busy detection: in-flight counting, `busy.probe` with gojq, and `grace`.
+6. Ollama model mode: `key`, model unload, and `/api/ps` reconciliation.
+7. Footprint learning and the state file.
+8. Metrics, the admin API and the container image.
+9. mlbox rollout: `deploy/mlbox/gpusched.yaml`, the Traefik and Sablier
+   changes, the Ollama port move, watching the Ancilla gateway, and the rollback steps.
+10. Generic quickstart example and README.
