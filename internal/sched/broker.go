@@ -172,6 +172,32 @@ func (b *Broker) SetRunning(unit string, running bool) {
 	b.locked(func(now time.Time) { b.core.SetRunning(now, unit, running) })
 }
 
+// AddUnit adds a unit at run time with its Control (internal/models: a model
+// first seen in a request or in /api/ps). It returns false, and changes
+// nothing, if the unit exists.
+func (b *Broker) AddUnit(u UnitConfig, ctl Control) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.core.AddUnit(u) {
+		return false
+	}
+	b.units[u.Name] = u
+	controls := make(map[string]Control, len(b.opt.Controls)+1)
+	for k, v := range b.opt.Controls {
+		controls[k] = v
+	}
+	controls[u.Name] = ctl
+	b.opt.Controls = controls
+	return true
+}
+
+// HasUnit reports whether a unit exists.
+func (b *Broker) HasUnit(name string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.core.HasUnit(name)
+}
+
 // Close stops the timer and waits for start and unload goroutines.
 func (b *Broker) Close() {
 	b.mu.Lock()
@@ -256,9 +282,16 @@ func (b *Broker) ticket(unit string, upgrade bool, waited time.Duration) Ticket 
 	}}
 }
 
+// control returns a unit's Control and config; AddUnit may run concurrently.
+func (b *Broker) control(unit string) (Control, UnitConfig) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.opt.Controls[unit], b.units[unit]
+}
+
 func (b *Broker) runStart(unit string) {
-	ctl := b.opt.Controls[unit]
-	timeout := b.units[unit].StartTimeout
+	ctl, cfg := b.control(unit)
+	timeout := cfg.StartTimeout
 	if timeout <= 0 {
 		timeout = 180 * time.Second
 	}
@@ -278,7 +311,7 @@ func (b *Broker) runStart(unit string) {
 }
 
 func (b *Broker) runUnload(unit string) {
-	ctl := b.opt.Controls[unit]
+	ctl, _ := b.control(unit)
 	ctx, cancel := context.WithTimeout(context.Background(), b.opt.UnloadTimeout)
 	defer cancel()
 	err := errNoControl(unit)

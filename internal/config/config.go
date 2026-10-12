@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/itchyny/gojq"
 	"gopkg.in/yaml.v3"
 )
 
@@ -372,6 +373,9 @@ func (p Probe) validate() error {
 	}
 	if p.Expr == "" {
 		return errors.New("expr: required")
+	}
+	if _, err := gojq.Parse(p.Expr); err != nil {
+		return fmt.Errorf("expr: %v", err)
 	}
 	return nil
 }

@@ -97,6 +97,7 @@ services:
 		{"bad unload scalar", svc + "    unload: [kill]\n", `"kill"`},
 		{"stop with driver none", "services:\n  a: {listen: ':1', upstream: 'http://a:1', lifecycle: {driver: none}, unload: [stop]}\n", "not possible with driver none"},
 		{"unload path", svc + "    unload: [{http: {path: free}}]\n", "must start with /"},
+		{"probe bad expr", svc + "    busy: {probe: {path: /queue, expr: \"(.a |\"}}\n", "busy.probe: expr:"},
 		{"probe without expr", svc + "    busy: {probe: {path: /queue}}\n", "expr: required"},
 		{"models key", "services:\n  a: {listen: ':1', upstream: 'http://a:1', lifecycle: {driver: none}, models: {key: model, unload: {http: {path: /x}}}}\n", "want json:<path>"},
 		{"models unload stop", "services:\n  a: {listen: ':1', upstream: 'http://a:1', lifecycle: {driver: none}, models: {key: json:.model, unload: stop}}\n", "http action is required"},

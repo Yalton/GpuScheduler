@@ -23,17 +23,34 @@ const (
 	HeaderWaitMs   = "X-GPU-Wait-Ms"  // time the request spent waiting for admission
 )
 
-// Handler proxies one service.
-type Handler struct {
-	svc   *config.Service
-	sched sched.Scheduler
-	log   *slog.Logger
-	rp    *httputil.ReverseProxy
+// ModelResolver finds the model a request is for (internal/models). It must
+// leave r.Body readable from the start. "" means the service itself.
+type ModelResolver interface {
+	Model(r *http.Request) string
 }
 
-func New(svc *config.Service, s sched.Scheduler, log *slog.Logger) *Handler {
+// Option configures a Handler.
+type Option func(*Handler)
+
+// WithModels sets sched.Request.Model from m, for a service with a models
+// block.
+func WithModels(m ModelResolver) Option { return func(h *Handler) { h.models = m } }
+
+// Handler proxies one service.
+type Handler struct {
+	svc    *config.Service
+	sched  sched.Scheduler
+	log    *slog.Logger
+	rp     *httputil.ReverseProxy
+	models ModelResolver
+}
+
+func New(svc *config.Service, s sched.Scheduler, log *slog.Logger, opts ...Option) *Handler {
 	log = log.With("service", svc.Name)
 	h := &Handler{svc: svc, sched: s, log: log}
+	for _, o := range opts {
+		o(h)
+	}
 	h.rp = &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(svc.UpstreamURL)
@@ -58,6 +75,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if strings.EqualFold(r.Header.Get(HeaderPriority), string(config.Batch)) {
 		req.Priority = config.Batch
+	}
+	if h.models != nil && !req.Upgrade {
+		req.Model = h.models.Model(r)
 	}
 
 	t, err := h.sched.Admit(r.Context(), req)

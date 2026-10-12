@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"gpusched/internal/config"
+	"gpusched/internal/models"
 	"gpusched/internal/sched"
 )
 
@@ -227,5 +228,42 @@ func waitFor(t *testing.T, cond func() bool) {
 			t.Fatal("condition not met within 2s")
 		}
 		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestModelExtractedAndBodyRestored(t *testing.T) {
+	fs := &fakeSched{}
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		fmt.Fprintf(w, "%d:%s", r.ContentLength, b)
+	}))
+	t.Cleanup(up.Close)
+	u, _ := url.Parse(up.URL)
+	svc := &config.Service{Name: "ollama", Priority: config.Interactive, UpstreamURL: u}
+	ex, err := models.NewExtractor("json:.model")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := httptest.NewServer(New(svc, fs, slog.New(slog.NewTextHandler(io.Discard, nil)), WithModels(ex)))
+	t.Cleanup(p.Close)
+
+	for _, tc := range []struct{ body, model string }{
+		{`{"model":"qwen3:14b","prompt":"hi","stream":false}`, "qwen3:14b"},
+		{`not json`, ""},
+		{`{"prompt":"no model"}`, ""},
+	} {
+		resp, err := http.Post(p.URL+"/api/generate", "application/json", strings.NewReader(tc.body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if want := fmt.Sprintf("%d:%s", len(tc.body), tc.body); string(got) != want {
+			t.Errorf("upstream got %q, want %q", got, want)
+		}
+		reqs, _ := fs.snapshot()
+		if last := reqs[len(reqs)-1]; last.Service != "ollama" || last.Model != tc.model {
+			t.Errorf("body %q: admission %+v, want model %q", tc.body, last, tc.model)
+		}
 	}
 }

@@ -30,24 +30,76 @@ type UnitConfig struct {
 	StartTimeout  time.Duration
 }
 
-// UnitsFromConfig builds one unit per configured service, in name order.
-// Model units (bead .6) are not built here yet.
+// UnitsFromConfig builds one unit per configured service, in name order. A
+// service with a models block is followed by one unit per model listed in
+// models.vram_mib (in name order); models first seen in requests or in
+// /api/ps are added later with Broker.AddUnit (internal/models).
+//
+// The service unit of a models service stands for the server itself (requests
+// with no model). Its models are separate units, so it is pinned (it cannot be
+// unloaded as a whole) and, without a vram_mib, gets a nominal 1 MiB peak
+// instead of "unknown", which would make every model-less request (/api/tags)
+// wait for the whole GPU.
 func UnitsFromConfig(cfg *config.Config) []UnitConfig {
 	var out []UnitConfig
 	for _, name := range cfg.ServiceNames() {
 		s := cfg.Services[name]
-		out = append(out, UnitConfig{
-			Name:          name,
-			Listen:        s.Listen,
-			VRAMMiB:       s.VRAMMiB,
-			Pin:           s.Pin,
-			QueueTimeout:  s.QueueTimeout.Duration,
-			IdleStopAfter: s.IdleStopAfter.Duration,
-			Grace:         s.Busy.Grace.Duration,
-			StartTimeout:  s.StartTimeout.Duration,
-		})
+		u := serviceUnit(s)
+		u.Name = name
+		if s.Models != nil {
+			u.Pin = true
+			if u.VRAMMiB == 0 {
+				u.VRAMMiB = 1
+			}
+		}
+		out = append(out, u)
+		if s.Models == nil {
+			continue
+		}
+		models := make([]string, 0, len(s.Models.VRAMMiB))
+		for m := range s.Models.VRAMMiB {
+			models = append(models, m)
+		}
+		sort.Strings(models)
+		for _, m := range models {
+			mu := ModelUnit(s, m)
+			mu.Name = UnitKey(name, m)
+			out = append(out, mu)
+		}
 	}
 	return out
+}
+
+// ModelUnit is the unit for one model of a models service: the service's
+// timeouts and pin, and the model's models.vram_mib (0 = unknown).
+func ModelUnit(s *config.Service, model string) UnitConfig {
+	u := serviceUnit(s)
+	u.Name = UnitKey(s.Name, model)
+	u.VRAMMiB = 0
+	if s.Models != nil {
+		u.VRAMMiB = s.Models.VRAMMiB[model]
+	}
+	return u
+}
+
+func serviceUnit(s *config.Service) UnitConfig {
+	return UnitConfig{
+		Name:          s.Name,
+		Listen:        s.Listen,
+		VRAMMiB:       s.VRAMMiB,
+		Pin:           s.Pin,
+		QueueTimeout:  dur(s.QueueTimeout),
+		IdleStopAfter: dur(s.IdleStopAfter),
+		Grace:         dur(s.Busy.Grace),
+		StartTimeout:  dur(s.StartTimeout),
+	}
+}
+
+func dur(d *config.Duration) time.Duration {
+	if d == nil {
+		return 0
+	}
+	return d.Duration
 }
 
 // UnitKey is the unit a request is for: "service", or "service/model" for a
@@ -154,6 +206,17 @@ func NewCore(reserveMiB int, units []UnitConfig) *Core {
 		c.order = append(c.order, u.Name)
 	}
 	return c
+}
+
+// AddUnit adds a unit at run time (a model first seen in a request or in
+// /api/ps). It returns false if a unit with that name exists.
+func (c *Core) AddUnit(u UnitConfig) bool {
+	if c.units[u.Name] != nil {
+		return false
+	}
+	c.units[u.Name] = &unitState{cfg: u}
+	c.order = append(c.order, u.Name)
+	return true
 }
 
 // HasUnit reports whether name is a configured unit.
