@@ -5,11 +5,11 @@ name: gpusched
 
 services:
   gpusched:
-    # Built in this repo (e8e0316, gpusched-3rl) and shipped with
+    # Built in this repo (ec80454, gpusched-3rl) and shipped with
     # docker save | docker load. The previous image, gpusched:65ceb7c, stays on
     # mlbox for a revert. Set GPUSCHED_IMAGE in .env next to this file to
     # switch versions.
-    image: ${GPUSCHED_IMAGE:-gpusched:e8e0316}
+    image: ${GPUSCHED_IMAGE:-gpusched:ec80454}
     container_name: gpusched
     restart: unless-stopped
     # NVML reports host PIDs; attribution reads /proc/<pid>/cgroup
