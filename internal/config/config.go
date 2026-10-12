@@ -1,0 +1,407 @@
+// Package config loads and validates the gpusched YAML config: the GPU, the
+// admin listener, defaults, and the GPU services gpusched fronts. See
+// docs/design.md section 4 for the format.
+package config
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"sort"
+	"strings"
+	"time"
+
+	"gopkg.in/yaml.v3"
+)
+
+// Default values applied by Load when the config leaves a field out.
+const (
+	DefaultReserveMiB    = 512
+	DefaultSampleHz      = 2
+	DefaultAdminListen   = "127.0.0.1:9400"
+	DefaultStateFile     = "/var/lib/gpusched/state.json"
+	DefaultQueueTimeout  = 120 * time.Second
+	DefaultIdleStopAfter = 30 * time.Minute
+	DefaultStartTimeout  = 180 * time.Second
+	DefaultBusyGrace     = 60 * time.Second
+)
+
+type Config struct {
+	GPU       GPU                 `yaml:"gpu"`
+	Admin     Admin               `yaml:"admin"`
+	StateFile string              `yaml:"state_file"`
+	Defaults  Defaults            `yaml:"defaults"`
+	Services  map[string]*Service `yaml:"services"`
+}
+
+type GPU struct {
+	Index      int     `yaml:"index"`
+	ReserveMiB int     `yaml:"reserve_mib"`
+	SampleHz   float64 `yaml:"sample_hz"`
+}
+
+type Admin struct {
+	Listen string `yaml:"listen"`
+}
+
+type Defaults struct {
+	QueueTimeout  *Duration `yaml:"queue_timeout"`
+	IdleStopAfter *Duration `yaml:"idle_stop_after"`
+	StartTimeout  *Duration `yaml:"start_timeout"`
+	BusyGrace     *Duration `yaml:"busy_grace"`
+}
+
+type Priority string
+
+const (
+	Interactive Priority = "interactive"
+	Batch       Priority = "batch"
+)
+
+// Service is one GPU service. After Load, every *Duration field is non-nil:
+// values the service leaves out come from Defaults.
+type Service struct {
+	Name          string    `yaml:"-"`
+	Listen        string    `yaml:"listen"`
+	Upstream      string    `yaml:"upstream"`
+	Lifecycle     Lifecycle `yaml:"lifecycle"`
+	Ready         *Ready    `yaml:"ready"`
+	VRAMMiB       int       `yaml:"vram_mib"`
+	Priority      Priority  `yaml:"priority"`
+	Pin           bool      `yaml:"pin"`
+	QueueTimeout  *Duration `yaml:"queue_timeout"`
+	IdleStopAfter *Duration `yaml:"idle_stop_after"`
+	StartTimeout  *Duration `yaml:"start_timeout"`
+	Busy          Busy      `yaml:"busy"`
+	Unload        []Action  `yaml:"unload"`
+	Models        *Models   `yaml:"models"`
+
+	// UpstreamURL is Upstream parsed by Load.
+	UpstreamURL *url.URL `yaml:"-"`
+}
+
+// Lifecycle says how to start and stop a service. Which fields apply depends
+// on Driver.
+type Lifecycle struct {
+	Driver    string `yaml:"driver"`    // docker | compose | systemd | command | none
+	Container string `yaml:"container"` // docker
+	File      string `yaml:"file"`      // compose
+	Service   string `yaml:"service"`   // compose
+	Unit      string `yaml:"unit"`      // systemd
+	User      bool   `yaml:"user"`      // systemd: a --user unit
+	Start     string `yaml:"start"`     // command
+	Stop      string `yaml:"stop"`      // command
+}
+
+type Ready struct {
+	Path string `yaml:"path"`
+}
+
+type Busy struct {
+	Probe *Probe    `yaml:"probe"`
+	Grace *Duration `yaml:"grace"`
+}
+
+// Probe polls an upstream path and evaluates a jq expression on the JSON reply.
+type Probe struct {
+	Path     string    `yaml:"path"`
+	Expr     string    `yaml:"expr"`
+	Interval *Duration `yaml:"interval"`
+}
+
+// Action is one unload step: an HTTP call to the upstream, or "stop".
+type Action struct {
+	HTTP *HTTPAction
+	Stop bool
+}
+
+type HTTPAction struct {
+	Method string `yaml:"method"`
+	Path   string `yaml:"path"`
+	Body   string `yaml:"body"`
+}
+
+func (a *Action) UnmarshalYAML(n *yaml.Node) error {
+	if n.Kind == yaml.ScalarNode {
+		if n.Value != "stop" {
+			return fmt.Errorf("line %d: unload action %q: want \"stop\" or {http: ...}", n.Line, n.Value)
+		}
+		a.Stop = true
+		return nil
+	}
+	var raw struct {
+		HTTP *HTTPAction `yaml:"http"`
+	}
+	if err := decodeStrict(n, &raw); err != nil {
+		return err
+	}
+	if raw.HTTP == nil {
+		return fmt.Errorf("line %d: unload action: want \"stop\" or {http: ...}", n.Line)
+	}
+	a.HTTP = raw.HTTP
+	return nil
+}
+
+// Models makes each model of a multi-model server (Ollama, vLLM) its own
+// schedulable unit.
+type Models struct {
+	Key     string         `yaml:"key"` // json:<jq path> into the request body
+	Unload  Action         `yaml:"unload"`
+	Loaded  *Loaded        `yaml:"loaded"`
+	VRAMMiB map[string]int `yaml:"vram_mib"`
+}
+
+type Loaded struct {
+	Probe Probe `yaml:"probe"`
+}
+
+// Duration is a time.Duration written as "30s", "2m" or 0.
+type Duration struct{ time.Duration }
+
+func (d *Duration) UnmarshalYAML(n *yaml.Node) error {
+	if n.Value == "0" {
+		d.Duration = 0
+		return nil
+	}
+	v, err := time.ParseDuration(n.Value)
+	if err != nil {
+		return fmt.Errorf("line %d: %v", n.Line, err)
+	}
+	d.Duration = v
+	return nil
+}
+
+func (d Duration) MarshalJSON() ([]byte, error) { return []byte(`"` + d.String() + `"`), nil }
+
+// Load reads, validates and fills in defaults for the config at path.
+func Load(path string) (*Config, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	c, err := Parse(b)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return c, nil
+}
+
+// Parse is Load for config bytes.
+func Parse(b []byte) (*Config, error) {
+	var c Config
+	dec := yaml.NewDecoder(bytes.NewReader(b))
+	dec.KnownFields(true)
+	if err := dec.Decode(&c); err != nil {
+		return nil, err
+	}
+	c.applyDefaults()
+	if err := c.validate(); err != nil {
+		return nil, err
+	}
+	return &c, nil
+}
+
+// ServiceNames returns the service names in sorted order.
+func (c *Config) ServiceNames() []string {
+	names := make([]string, 0, len(c.Services))
+	for n := range c.Services {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	return names
+}
+
+func (c *Config) applyDefaults() {
+	if c.GPU.ReserveMiB == 0 {
+		c.GPU.ReserveMiB = DefaultReserveMiB
+	}
+	if c.GPU.SampleHz == 0 {
+		c.GPU.SampleHz = DefaultSampleHz
+	}
+	if c.Admin.Listen == "" {
+		c.Admin.Listen = DefaultAdminListen
+	}
+	if c.StateFile == "" {
+		c.StateFile = DefaultStateFile
+	}
+	d := &c.Defaults
+	orDefault(&d.QueueTimeout, DefaultQueueTimeout)
+	orDefault(&d.IdleStopAfter, DefaultIdleStopAfter)
+	orDefault(&d.StartTimeout, DefaultStartTimeout)
+	orDefault(&d.BusyGrace, DefaultBusyGrace)
+	for name, s := range c.Services {
+		if s == nil {
+			continue
+		}
+		s.Name = name
+		if s.Priority == "" {
+			s.Priority = Interactive
+		}
+		orDefault(&s.QueueTimeout, d.QueueTimeout.Duration)
+		orDefault(&s.IdleStopAfter, d.IdleStopAfter.Duration)
+		orDefault(&s.StartTimeout, d.StartTimeout.Duration)
+		orDefault(&s.Busy.Grace, d.BusyGrace.Duration)
+		if s.Busy.Probe != nil {
+			orDefault(&s.Busy.Probe.Interval, time.Second)
+		}
+		if s.Models != nil && s.Models.Loaded != nil {
+			orDefault(&s.Models.Loaded.Probe.Interval, 5*time.Second)
+		}
+	}
+}
+
+func orDefault(p **Duration, v time.Duration) {
+	if *p == nil {
+		*p = &Duration{v}
+	}
+}
+
+func (c *Config) validate() error {
+	var errs []error
+	fail := func(format string, a ...any) { errs = append(errs, fmt.Errorf(format, a...)) }
+
+	if c.GPU.ReserveMiB < 0 {
+		fail("gpu.reserve_mib: must not be negative")
+	}
+	if c.GPU.SampleHz < 0 {
+		fail("gpu.sample_hz: must not be negative")
+	}
+	if len(c.Services) == 0 {
+		fail("services: at least one service is required")
+	}
+	listens := map[string]string{c.Admin.Listen: "admin.listen"}
+	for _, name := range c.ServiceNames() {
+		s := c.Services[name]
+		at := "services." + name
+		if s == nil {
+			fail("%s: empty service", at)
+			continue
+		}
+		if s.Listen == "" {
+			fail("%s.listen: required", at)
+		} else if other, dup := listens[s.Listen]; dup {
+			fail("%s.listen: %q is already used by %s", at, s.Listen, other)
+		} else {
+			listens[s.Listen] = at
+		}
+		u, err := url.Parse(s.Upstream)
+		switch {
+		case s.Upstream == "":
+			fail("%s.upstream: required", at)
+		case err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "":
+			fail("%s.upstream: %q is not an http(s) URL", at, s.Upstream)
+		default:
+			s.UpstreamURL = u
+		}
+		if err := s.Lifecycle.validate(); err != nil {
+			fail("%s.lifecycle: %v", at, err)
+		}
+		if s.Priority != Interactive && s.Priority != Batch {
+			fail("%s.priority: %q: want interactive or batch", at, s.Priority)
+		}
+		if s.VRAMMiB < 0 {
+			fail("%s.vram_mib: must not be negative", at)
+		}
+		if s.Ready != nil && !strings.HasPrefix(s.Ready.Path, "/") {
+			fail("%s.ready.path: must start with /", at)
+		}
+		if p := s.Busy.Probe; p != nil {
+			if err := p.validate(); err != nil {
+				fail("%s.busy.probe: %v", at, err)
+			}
+		}
+		for i, a := range s.Unload {
+			if err := a.validate(s.Lifecycle.Driver); err != nil {
+				fail("%s.unload[%d]: %v", at, i, err)
+			}
+		}
+		if m := s.Models; m != nil {
+			if !strings.HasPrefix(m.Key, "json:") {
+				fail("%s.models.key: %q: want json:<path>, e.g. json:.model", at, m.Key)
+			}
+			if m.Unload.HTTP == nil {
+				fail("%s.models.unload: an http action is required", at)
+			} else if err := m.Unload.validate(""); err != nil {
+				fail("%s.models.unload: %v", at, err)
+			}
+			if m.Loaded != nil {
+				if err := m.Loaded.Probe.validate(); err != nil {
+					fail("%s.models.loaded.probe: %v", at, err)
+				}
+			}
+			for model, mib := range m.VRAMMiB {
+				if mib < 0 {
+					fail("%s.models.vram_mib[%q]: must not be negative", at, model)
+				}
+			}
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (l Lifecycle) validate() error {
+	need := func(field, v string) error {
+		if v == "" {
+			return fmt.Errorf("driver %s needs %s", l.Driver, field)
+		}
+		return nil
+	}
+	switch l.Driver {
+	case "docker":
+		return need("container", l.Container)
+	case "compose":
+		return errors.Join(need("file", l.File), need("service", l.Service))
+	case "systemd":
+		return need("unit", l.Unit)
+	case "command":
+		return errors.Join(need("start", l.Start), need("stop", l.Stop))
+	case "none":
+		return nil
+	case "":
+		return errors.New("driver: required (docker, compose, systemd, command or none)")
+	default:
+		return fmt.Errorf("driver %q: want docker, compose, systemd, command or none", l.Driver)
+	}
+}
+
+func (p Probe) validate() error {
+	if !strings.HasPrefix(p.Path, "/") {
+		return errors.New("path: must start with /")
+	}
+	if p.Expr == "" {
+		return errors.New("expr: required")
+	}
+	return nil
+}
+
+func (a Action) validate(driver string) error {
+	if a.Stop {
+		if driver == "none" {
+			return errors.New("stop: not possible with driver none")
+		}
+		return nil
+	}
+	if !strings.HasPrefix(a.HTTP.Path, "/") {
+		return errors.New("http.path: must start with /")
+	}
+	switch a.HTTP.Method {
+	case "":
+		a.HTTP.Method = "POST"
+	case "GET", "POST", "PUT", "DELETE", "PATCH":
+	default:
+		return fmt.Errorf("http.method %q: not supported", a.HTTP.Method)
+	}
+	return nil
+}
+
+func decodeStrict(n *yaml.Node, v any) error {
+	b, err := yaml.Marshal(n)
+	if err != nil {
+		return err
+	}
+	dec := yaml.NewDecoder(bytes.NewReader(b))
+	dec.KnownFields(true)
+	return dec.Decode(v)
+}

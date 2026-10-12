@@ -1,0 +1,57 @@
+gpu:
+  index: 0
+  reserve_mib: 512
+  sample_hz: 2
+
+defaults:
+  queue_timeout: 120s
+  idle_stop_after: 30m
+
+services:
+  whisper:
+    listen: ":8001"
+    upstream: "http://whisper-api:8000"
+    lifecycle: { driver: docker, container: whisper-api }
+    ready: { path: /docs }
+    vram_mib: 5500
+    priority: interactive
+    queue_timeout: 35s
+
+  comfyui:
+    listen: ":8188"
+    upstream: "http://wan22-comfyui:8188"
+    lifecycle: { driver: docker, container: wan22-comfyui }
+    ready: { path: /system_stats }
+    vram_mib: 23500
+    priority: batch
+    busy:
+      probe: { path: /queue, expr: '(.queue_running + .queue_pending) | length > 0' }
+    unload:
+      - { http: { method: POST, path: /free, body: '{"unload_models":true,"free_memory":true}' } }
+      - stop
+
+  ollama:
+    listen: ":11434"
+    upstream: "http://127.0.0.1:11435"
+    lifecycle: { driver: none }
+    models:
+      key: json:.model
+      unload: { http: { method: POST, path: /api/generate, body: '{"model":"{{.Model}}","keep_alive":0}' } }
+      loaded: { probe: { path: /api/ps, expr: '[.models[].name]' } }
+      vram_mib: { "qwen3:14b": 14400, "mxbai-embed-large": 1100 }
+
+  kokoro:
+    listen: ":8880"
+    upstream: "http://kokoro-tts:8880"
+    lifecycle: { driver: compose, file: /srv/tts/docker-compose.yml, service: kokoro }
+    idle_stop_after: 0
+
+  speaker:
+    listen: "127.0.0.1:8060"
+    upstream: "http://127.0.0.1:18060"
+    lifecycle: { driver: systemd, unit: speaker.service, user: true }
+
+  custom:
+    listen: ":9000"
+    upstream: "https://10.0.0.5:9000"
+    lifecycle: { driver: command, start: "/opt/svc/start", stop: "/opt/svc/stop" }

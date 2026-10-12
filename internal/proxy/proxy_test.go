@@ -1,0 +1,231 @@
+package proxy
+
+import (
+	"bufio"
+	"context"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"gpusched/internal/config"
+	"gpusched/internal/sched"
+)
+
+// fakeSched records admissions and can be told to reject.
+type fakeSched struct {
+	mu       sync.Mutex
+	reqs     []sched.Request
+	released int
+	waited   time.Duration
+	reject   *sched.Rejection
+}
+
+func (f *fakeSched) Admit(ctx context.Context, req sched.Request) (sched.Ticket, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.reqs = append(f.reqs, req)
+	if f.reject != nil {
+		return sched.Ticket{}, f.reject
+	}
+	return sched.Ticket{Waited: f.waited, Release: func() {
+		f.mu.Lock()
+		f.released++
+		f.mu.Unlock()
+	}}, nil
+}
+
+func (f *fakeSched) Status() sched.Status { return sched.Status{} }
+
+func (f *fakeSched) snapshot() ([]sched.Request, int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]sched.Request(nil), f.reqs...), f.released
+}
+
+func newProxy(t *testing.T, upstream http.Handler, fs *fakeSched) *httptest.Server {
+	t.Helper()
+	up := httptest.NewServer(upstream)
+	t.Cleanup(up.Close)
+	u, _ := url.Parse(up.URL)
+	svc := &config.Service{Name: "svc", Priority: config.Interactive, UpstreamURL: u}
+	p := httptest.NewServer(New(svc, fs, slog.New(slog.NewTextHandler(io.Discard, nil))))
+	t.Cleanup(p.Close)
+	return p
+}
+
+func TestForwardsAndReleases(t *testing.T) {
+	fs := &fakeSched{waited: 1500 * time.Millisecond}
+	var gotHost, gotPrio string
+	p := newProxy(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotHost, gotPrio = r.Host, r.Header.Get(HeaderPriority)
+		w.Header().Set("X-Upstream", "yes")
+		fmt.Fprintf(w, "%s %s", r.Method, r.URL.RequestURI())
+	}), fs)
+
+	req, _ := http.NewRequest("POST", p.URL+"/v1/audio?x=1", strings.NewReader("body"))
+	req.Host = "whisper.lan"
+	req.Header.Set(HeaderPriority, "Batch")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+
+	if string(body) != "POST /v1/audio?x=1" || resp.Header.Get("X-Upstream") != "yes" {
+		t.Errorf("response = %q %v", body, resp.Header)
+	}
+	if got := resp.Header.Get(HeaderWaitMs); got != "1500" {
+		t.Errorf("%s = %q, want 1500", HeaderWaitMs, got)
+	}
+	if gotHost != "whisper.lan" {
+		t.Errorf("upstream Host = %q, want the client's whisper.lan", gotHost)
+	}
+	if gotPrio != "" {
+		t.Errorf("%s reached the upstream", HeaderPriority)
+	}
+	reqs, _ := fs.snapshot()
+	if len(reqs) != 1 || reqs[0].Service != "svc" || reqs[0].Priority != config.Batch || reqs[0].Upgrade {
+		t.Errorf("admission requests = %+v", reqs)
+	}
+	waitFor(t, func() bool { _, r := fs.snapshot(); return r == 1 })
+}
+
+func TestStreamingIsFlushedAndHoldsTicket(t *testing.T) {
+	fs := &fakeSched{}
+	next := make(chan struct{})
+	p := newProxy(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		fmt.Fprintln(w, `{"n":1}`)
+		w.(http.Flusher).Flush()
+		<-next
+		fmt.Fprintln(w, `{"n":2}`)
+	}), fs)
+
+	resp, err := http.Get(p.URL + "/api/generate")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	br := bufio.NewReader(resp.Body)
+
+	line, err := br.ReadString('\n')
+	if err != nil || line != "{\"n\":1}\n" {
+		t.Fatalf("first chunk = %q, %v (not flushed before the upstream finished?)", line, err)
+	}
+	if _, released := fs.snapshot(); released != 0 {
+		t.Fatal("ticket released while the response was still streaming")
+	}
+	close(next)
+	if line, _ = br.ReadString('\n'); line != "{\"n\":2}\n" {
+		t.Fatalf("second chunk = %q", line)
+	}
+	io.Copy(io.Discard, br)
+	waitFor(t, func() bool { _, r := fs.snapshot(); return r == 1 })
+}
+
+func TestWebSocketPassthrough(t *testing.T) {
+	fs := &fakeSched{}
+	p := newProxy(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Upgrade") != "websocket" {
+			http.Error(w, "want upgrade", 400)
+			return
+		}
+		conn, rw, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+		rw.Flush()
+		io.Copy(conn, rw) // echo
+	}), fs)
+
+	conn, err := net.Dial("tcp", strings.TrimPrefix(p.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+	fmt.Fprintf(conn, "GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\n\r\n")
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("status = %d, want 101", resp.StatusCode)
+	}
+	for _, msg := range []string{"ping", "second frame"} {
+		fmt.Fprint(conn, msg)
+		buf := make([]byte, len(msg))
+		if _, err := io.ReadFull(br, buf); err != nil || string(buf) != msg {
+			t.Fatalf("echo = %q, %v; want %q", buf, err, msg)
+		}
+	}
+
+	// The connection is still open, but an upgrade must not hold the ticket.
+	reqs, released := fs.snapshot()
+	if len(reqs) != 1 || !reqs[0].Upgrade || released != 1 {
+		t.Errorf("reqs = %+v released = %d; want one upgrade request, already released", reqs, released)
+	}
+}
+
+func TestRejection(t *testing.T) {
+	fs := &fakeSched{reject: &sched.Rejection{Status: 503, RetryAfter: 1200 * time.Millisecond, Reason: "queue timeout"}}
+	called := false
+	p := newProxy(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { called = true }), fs)
+
+	resp, err := http.Get(p.URL + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 503 || resp.Header.Get("Retry-After") != "2" {
+		t.Errorf("status %d Retry-After %q, want 503 and 2", resp.StatusCode, resp.Header.Get("Retry-After"))
+	}
+	if !strings.Contains(string(body), "queue timeout") {
+		t.Errorf("body = %s", body)
+	}
+	if called {
+		t.Error("rejected request reached the upstream")
+	}
+}
+
+func TestUpstreamDown(t *testing.T) {
+	fs := &fakeSched{}
+	u, _ := url.Parse("http://127.0.0.1:1")
+	svc := &config.Service{Name: "svc", Priority: config.Interactive, UpstreamURL: u}
+	p := httptest.NewServer(New(svc, fs, slog.New(slog.NewTextHandler(io.Discard, nil))))
+	defer p.Close()
+
+	resp, err := http.Get(p.URL + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 502 {
+		t.Errorf("status = %d, want 502", resp.StatusCode)
+	}
+	waitFor(t, func() bool { _, r := fs.snapshot(); return r == 1 })
+}
+
+func waitFor(t *testing.T, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatal("condition not met within 2s")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}

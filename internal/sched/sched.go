@@ -1,0 +1,79 @@
+// Package sched decides when a request may use the GPU. The real scheduler
+// (reservations, LRU eviction, queueing; docs/design.md section 5) comes in a
+// later bead. This file defines the interface the proxy calls and AdmitAll, a
+// stand-in that admits every request at once.
+package sched
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"gpusched/internal/config"
+)
+
+// Request asks for a service (or one model of a multi-model service).
+type Request struct {
+	Service  string
+	Model    string // empty unless the service has a models block
+	Priority config.Priority
+	// Upgrade is true for WebSocket and other upgraded connections. They need
+	// the service running but do not count as busy (design section 4).
+	Upgrade bool
+}
+
+// Ticket is an admission. The caller must call Release once the request has
+// finished, including after the response body has been fully streamed.
+type Ticket struct {
+	Waited  time.Duration
+	Release func()
+}
+
+// Rejection is returned by Admit when a request will not be served. The proxy
+// answers with Status, and with a Retry-After header if RetryAfter is set.
+type Rejection struct {
+	Status     int // 503 queue timeout, 507 never fits, 502 start failure
+	RetryAfter time.Duration
+	Reason     string
+}
+
+func (r *Rejection) Error() string { return fmt.Sprintf("%d: %s", r.Status, r.Reason) }
+
+// Scheduler admits requests. Admit blocks while the request waits for VRAM,
+// and returns early with ctx.Err() if the client goes away.
+type Scheduler interface {
+	Admit(ctx context.Context, req Request) (Ticket, error)
+	Status() Status
+}
+
+// Status is what the admin endpoint reports.
+type Status struct {
+	GPU      *GPUStatus      `json:"gpu,omitempty"`
+	Services []ServiceStatus `json:"services"`
+	Queue    []QueuedRequest `json:"queue"`
+}
+
+type GPUStatus struct {
+	TotalMiB    int `json:"total_mib"`
+	UsedMiB     int `json:"used_mib"`
+	ForeignMiB  int `json:"foreign_mib"`
+	ReserveMiB  int `json:"reserve_mib"`
+	HeadroomMiB int `json:"headroom_mib"`
+}
+
+type ServiceStatus struct {
+	Name        string `json:"name"`
+	Listen      string `json:"listen"`
+	State       string `json:"state"` // stopped, starting, idle, busy, unloading, unknown
+	UsedMiB     int    `json:"used_mib"`
+	PeakMiB     int    `json:"peak_mib"`
+	ReservedMiB int    `json:"reserved_mib"`
+	InFlight    int    `json:"in_flight"`
+}
+
+type QueuedRequest struct {
+	Service  string          `json:"service"`
+	Model    string          `json:"model,omitempty"`
+	Priority config.Priority `json:"priority"`
+	Age      time.Duration   `json:"age_ns"`
+}

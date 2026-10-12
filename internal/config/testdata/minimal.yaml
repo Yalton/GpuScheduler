@@ -1,0 +1,5 @@
+services:
+  tts:
+    listen: ":8880"
+    upstream: "http://localhost:18880"
+    lifecycle: { driver: docker, container: tts }
