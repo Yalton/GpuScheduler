@@ -25,7 +25,12 @@ import (
 func main() {
 	configPath := flag.String("config", "/etc/gpusched.yaml", "config file")
 	check := flag.Bool("check", false, "validate the config and exit")
+	probe := flag.Bool("probe-gpu", false, "print VRAM per process and its service, then exit")
 	flag.Parse()
+	if *probe {
+		runProbe(*configPath)
+		return
+	}
 
 	log := slog.New(slog.NewJSONHandler(os.Stderr, nil))
 	cfg, err := config.Load(*configPath)

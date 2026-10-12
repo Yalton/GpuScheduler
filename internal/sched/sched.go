@@ -1,6 +1,6 @@
-// Package sched decides when a request may use the GPU. The real scheduler
-// (reservations, LRU eviction, queueing; docs/design.md section 5) comes in a
-// later bead. This file defines the interface the proxy calls and AdmitAll, a
+// Package sched decides when a request may use the GPU (docs/design.md
+// section 5). Core is the pure decision logic; Broker wraps it with blocking
+// admission, timers and the start and unload goroutines. AdmitAll is a
 // stand-in that admits every request at once.
 package sched
 
@@ -67,13 +67,15 @@ type ServiceStatus struct {
 	State       string `json:"state"` // stopped, starting, idle, busy, unloading, unknown
 	UsedMiB     int    `json:"used_mib"`
 	PeakMiB     int    `json:"peak_mib"`
+	LearnedMiB  int    `json:"learned_mib,omitempty"`
 	ReservedMiB int    `json:"reserved_mib"`
 	InFlight    int    `json:"in_flight"`
+	Pinned      bool   `json:"pinned,omitempty"`
 }
 
 type QueuedRequest struct {
 	Service  string          `json:"service"`
 	Model    string          `json:"model,omitempty"`
-	Priority config.Priority `json:"priority"`
+	Priority config.Priority `json:"priority"` // effective: aged batch shows as interactive
 	Age      time.Duration   `json:"age_ns"`
 }

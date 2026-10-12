@@ -1,0 +1,298 @@
+package sched
+
+import (
+	"context"
+	"log/slog"
+	"sync"
+	"time"
+)
+
+// VRAMView is the scheduler's view of the GPU. The caller samples NVML and
+// attributes memory to units; Snapshot returns the latest reading. Call
+// Broker.Refresh after each new sample so a drop in foreign or unit memory
+// re-evaluates the queue.
+type VRAMView interface {
+	Snapshot() VRAMSnapshot
+}
+
+// Control starts and unloads one unit.
+type Control interface {
+	// Start starts the unit (a no-op if it is already running).
+	Start(ctx context.Context) error
+	// WaitReady returns once the unit answers its ready check.
+	WaitReady(ctx context.Context) error
+	// Unload runs the unit's unload actions and returns once the VRAM is
+	// released, as seen by VRAMView, or fails.
+	Unload(ctx context.Context) error
+}
+
+// Clock is time for the broker; tests use a fake.
+type Clock interface {
+	Now() time.Time
+	// AfterFunc calls f in its own goroutine after d. stop cancels it.
+	AfterFunc(d time.Duration, f func()) (stop func() bool)
+}
+
+type realClock struct{}
+
+func (realClock) Now() time.Time { return time.Now() }
+func (realClock) AfterFunc(d time.Duration, f func()) func() bool {
+	return time.AfterFunc(d, f).Stop
+}
+
+// RealClock is the wall clock.
+var RealClock Clock = realClock{}
+
+// DefaultUnloadTimeout bounds one Unload call.
+const DefaultUnloadTimeout = 2 * time.Minute
+
+// Options configures a Broker.
+type Options struct {
+	ReserveMiB    int
+	Units         []UnitConfig
+	View          VRAMView
+	Controls      map[string]Control // by unit name
+	Clock         Clock              // default RealClock
+	UnloadTimeout time.Duration      // default DefaultUnloadTimeout
+	Log           *slog.Logger
+}
+
+type result struct {
+	ticket Ticket
+	err    error
+}
+
+type waiter struct {
+	ch      chan result
+	upgrade bool
+}
+
+// Broker is the Scheduler: Core plus blocking admission, a timer for queue
+// timeouts, aging, grace and idle stop, and goroutines for starts and unloads.
+type Broker struct {
+	mu      sync.Mutex
+	core    *Core
+	opt     Options
+	units   map[string]UnitConfig
+	waiters map[uint64]*waiter
+	stop    func() bool
+	wakeAt  time.Time
+	closed  bool
+	wg      sync.WaitGroup
+}
+
+var _ Scheduler = (*Broker)(nil)
+
+// NewBroker builds a Broker. Every unit must have a Control.
+func NewBroker(opt Options) *Broker {
+	if opt.Clock == nil {
+		opt.Clock = RealClock
+	}
+	if opt.UnloadTimeout <= 0 {
+		opt.UnloadTimeout = DefaultUnloadTimeout
+	}
+	if opt.Log == nil {
+		opt.Log = slog.New(slog.DiscardHandler)
+	}
+	b := &Broker{
+		core:    NewCore(opt.ReserveMiB, opt.Units),
+		opt:     opt,
+		units:   map[string]UnitConfig{},
+		waiters: map[uint64]*waiter{},
+	}
+	for _, u := range opt.Units {
+		b.units[u.Name] = u
+	}
+	return b
+}
+
+// Admit blocks until the request is admitted, rejected (*Rejection) or ctx
+// ends (ctx.Err(); the request leaves the queue).
+func (b *Broker) Admit(ctx context.Context, req Request) (Ticket, error) {
+	if err := ctx.Err(); err != nil {
+		return Ticket{}, err
+	}
+	b.mu.Lock()
+	now := b.opt.Clock.Now()
+	id, rej := b.core.Enqueue(now, b.opt.View.Snapshot(), req)
+	if rej != nil {
+		b.mu.Unlock()
+		b.opt.Log.Info("rejected", "service", req.Service, "status", rej.Status, "reason", rej.Reason)
+		return Ticket{}, rej
+	}
+	w := &waiter{ch: make(chan result, 1), upgrade: req.Upgrade}
+	b.waiters[id] = w
+	b.evaluateLocked()
+	b.mu.Unlock()
+
+	select {
+	case r := <-w.ch:
+		return r.ticket, r.err
+	case <-ctx.Done():
+	}
+	b.mu.Lock()
+	if b.core.Cancel(b.opt.Clock.Now(), id) {
+		delete(b.waiters, id)
+		b.evaluateLocked()
+		b.mu.Unlock()
+		return Ticket{}, ctx.Err()
+	}
+	b.mu.Unlock()
+	// Decided just as ctx ended: give back an admission nobody will use.
+	if r := <-w.ch; r.err == nil {
+		r.ticket.Release()
+	}
+	return Ticket{}, ctx.Err()
+}
+
+// Status reports the GPU, units and queue.
+func (b *Broker) Status() Status {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.core.Status(b.opt.Clock.Now(), b.opt.View.Snapshot())
+}
+
+// Refresh re-evaluates after a new VRAM sample (for example, foreign VRAM
+// dropped).
+func (b *Broker) Refresh() { b.locked(func(time.Time) {}) }
+
+// SetBusy is the external busy signal for a unit (busy.probe, bead .5).
+func (b *Broker) SetBusy(unit string, busy bool) {
+	b.locked(func(now time.Time) { b.core.SetBusy(now, unit, busy) })
+}
+
+// SetLearnedPeak sets a unit's learned peak in MiB (bead .7).
+func (b *Broker) SetLearnedPeak(unit string, mib int) {
+	b.locked(func(time.Time) { b.core.SetLearnedPeak(unit, mib) })
+}
+
+// SetRunning reconciles whether a unit is running (startup and periodic
+// reconciliation, bead .8).
+func (b *Broker) SetRunning(unit string, running bool) {
+	b.locked(func(now time.Time) { b.core.SetRunning(now, unit, running) })
+}
+
+// Close stops the timer and waits for start and unload goroutines.
+func (b *Broker) Close() {
+	b.mu.Lock()
+	b.closed = true
+	if b.stop != nil {
+		b.stop()
+	}
+	b.mu.Unlock()
+	b.wg.Wait()
+}
+
+func (b *Broker) locked(f func(now time.Time)) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	f(b.opt.Clock.Now())
+	b.evaluateLocked()
+}
+
+func (b *Broker) evaluateLocked() {
+	now := b.opt.Clock.Now()
+	for _, d := range b.core.Evaluate(now, b.opt.View.Snapshot()) {
+		switch d.Kind {
+		case DecideAdmit:
+			if w := b.waiters[d.ID]; w != nil {
+				delete(b.waiters, d.ID)
+				w.ch <- result{ticket: b.ticket(d.Unit, w.upgrade, d.Waited)}
+			}
+		case DecideReject:
+			if w := b.waiters[d.ID]; w != nil {
+				delete(b.waiters, d.ID)
+				b.opt.Log.Info("rejected", "unit", d.Unit, "status", d.Rejection.Status, "reason", d.Rejection.Reason)
+				w.ch <- result{err: d.Rejection}
+			}
+		case DecideStart:
+			b.opt.Log.Info("start", "unit", d.Unit)
+			b.spawn(func() { b.runStart(d.Unit) })
+		case DecideUnload:
+			b.opt.Log.Info("unload", "unit", d.Unit, "reason", d.Reason)
+			b.spawn(func() { b.runUnload(d.Unit) })
+		}
+	}
+	b.rearmLocked(now)
+}
+
+func (b *Broker) spawn(f func()) {
+	b.wg.Add(1)
+	go func() {
+		defer b.wg.Done()
+		f()
+	}()
+}
+
+func (b *Broker) rearmLocked(now time.Time) {
+	next := b.core.NextWake(now)
+	if b.closed || next.Equal(b.wakeAt) {
+		return
+	}
+	if b.stop != nil {
+		b.stop()
+		b.stop = nil
+	}
+	b.wakeAt = next
+	if next.IsZero() {
+		return
+	}
+	b.stop = b.opt.Clock.AfterFunc(next.Sub(now), func() {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		if b.wakeAt.Equal(next) {
+			b.wakeAt, b.stop = time.Time{}, nil
+		}
+		b.evaluateLocked()
+	})
+}
+
+func (b *Broker) ticket(unit string, upgrade bool, waited time.Duration) Ticket {
+	var once sync.Once
+	return Ticket{Waited: waited, Release: func() {
+		once.Do(func() {
+			b.locked(func(now time.Time) { b.core.Release(now, unit, upgrade) })
+		})
+	}}
+}
+
+func (b *Broker) runStart(unit string) {
+	ctl := b.opt.Controls[unit]
+	timeout := b.units[unit].StartTimeout
+	if timeout <= 0 {
+		timeout = 180 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	err := errNoControl(unit)
+	if ctl != nil {
+		err = ctl.Start(ctx)
+		if err == nil {
+			err = ctl.WaitReady(ctx)
+		}
+	}
+	if err != nil {
+		b.opt.Log.Warn("start failed", "unit", unit, "err", err)
+	}
+	b.locked(func(now time.Time) { b.core.StartDone(now, unit, err) })
+}
+
+func (b *Broker) runUnload(unit string) {
+	ctl := b.opt.Controls[unit]
+	ctx, cancel := context.WithTimeout(context.Background(), b.opt.UnloadTimeout)
+	defer cancel()
+	err := errNoControl(unit)
+	if ctl != nil {
+		err = ctl.Unload(ctx)
+	}
+	if err != nil {
+		b.opt.Log.Warn("unload failed", "unit", unit, "err", err)
+	}
+	b.locked(func(now time.Time) { b.core.UnloadDone(now, unit, err) })
+}
+
+type noControlError string
+
+func (e noControlError) Error() string { return "no control for unit " + string(e) }
+
+func errNoControl(unit string) error { return noControlError(unit) }

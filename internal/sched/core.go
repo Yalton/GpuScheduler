@@ -1,0 +1,656 @@
+package sched
+
+import (
+	"fmt"
+	"net/http"
+	"sort"
+	"time"
+
+	"gpusched/internal/config"
+)
+
+// AgeToInteractive is how long a batch request waits before it is ordered as
+// interactive (design section 5, fairness).
+const AgeToInteractive = 10 * time.Minute
+
+// EvictRetryAfter is how long a unit whose unload failed is left out of
+// eviction candidates ("skipped for this round", design section 5).
+const EvictRetryAfter = 30 * time.Second
+
+// UnitConfig is the scheduling view of one unit: a service, or later one model
+// of a multi-model service keyed "service/model".
+type UnitConfig struct {
+	Name          string
+	Listen        string
+	VRAMMiB       int // floor and initial guess for the peak; 0 = unknown
+	Pin           bool
+	QueueTimeout  time.Duration
+	IdleStopAfter time.Duration // 0 = never
+	Grace         time.Duration
+	StartTimeout  time.Duration
+}
+
+// UnitsFromConfig builds one unit per configured service, in name order.
+// Model units (bead .6) are not built here yet.
+func UnitsFromConfig(cfg *config.Config) []UnitConfig {
+	var out []UnitConfig
+	for _, name := range cfg.ServiceNames() {
+		s := cfg.Services[name]
+		out = append(out, UnitConfig{
+			Name:          name,
+			Listen:        s.Listen,
+			VRAMMiB:       s.VRAMMiB,
+			Pin:           s.Pin,
+			QueueTimeout:  s.QueueTimeout.Duration,
+			IdleStopAfter: s.IdleStopAfter.Duration,
+			Grace:         s.Busy.Grace.Duration,
+			StartTimeout:  s.StartTimeout.Duration,
+		})
+	}
+	return out
+}
+
+// UnitKey is the unit a request is for: "service", or "service/model" for a
+// model of a multi-model service.
+func UnitKey(service, model string) string {
+	if model == "" {
+		return service
+	}
+	return service + "/" + model
+}
+
+// VRAMSnapshot is one reading of the GPU, attributed to units.
+type VRAMSnapshot struct {
+	TotalMiB   int
+	ForeignMiB int
+	UsedMiB    map[string]int // by unit name; missing = 0
+}
+
+// Phase is a unit's lifecycle state as the scheduler sees it.
+type Phase int
+
+const (
+	Stopped Phase = iota
+	Starting
+	Loaded
+	Unloading
+)
+
+func (p Phase) String() string {
+	return [...]string{"stopped", "starting", "loaded", "unloading"}[p]
+}
+
+// DecisionKind says what the caller of Core.Evaluate must do.
+type DecisionKind int
+
+const (
+	// DecideAdmit: the request may go to the upstream now.
+	DecideAdmit DecisionKind = iota
+	// DecideReject: answer the request with Rejection.
+	DecideReject
+	// DecideStart: start the unit and wait until it is ready, then call
+	// Core.StartDone.
+	DecideStart
+	// DecideUnload: unload the unit, then call Core.UnloadDone.
+	DecideUnload
+)
+
+func (k DecisionKind) String() string {
+	return [...]string{"admit", "reject", "start", "unload"}[k]
+}
+
+// Decision is one output of the core.
+type Decision struct {
+	Kind      DecisionKind
+	ID        uint64 // request, for admit and reject
+	Unit      string
+	Rejection *Rejection // for reject
+	Waited    time.Duration
+	Reason    string // for unload: "evict" or "idle"
+}
+
+type unitState struct {
+	cfg        UnitConfig
+	phase      Phase
+	learned    int
+	inFlight   int
+	extBusy    bool
+	lastEnd    time.Time // end of the last request or busy period (grace runs from here)
+	lastUsed   time.Time // LRU key and idle clock
+	skipUntil  time.Time // eviction skipped after a failed unload
+	backfilled bool      // admitted by backfill and still busy
+	waiters    []*queued // admitted, waiting for the unit to be ready
+}
+
+type queued struct {
+	id      uint64
+	unit    string
+	service string
+	model   string
+	prio    config.Priority
+	upgrade bool
+	arrived time.Time
+	expires time.Time
+}
+
+// Core is the scheduler's decision logic: no goroutines, no I/O, no clock.
+// Every method takes the current time; Evaluate also takes a VRAM snapshot.
+// Methods that change state record decisions; Evaluate returns them together
+// with its own.
+type Core struct {
+	reserveMiB int
+	units      map[string]*unitState
+	order      []string // config order, LRU tie-break
+	queue      []*queued
+	nextID     uint64
+	out        []Decision
+}
+
+// NewCore builds a core for one GPU.
+func NewCore(reserveMiB int, units []UnitConfig) *Core {
+	c := &Core{reserveMiB: reserveMiB, units: map[string]*unitState{}}
+	for _, u := range units {
+		c.units[u.Name] = &unitState{cfg: u}
+		c.order = append(c.order, u.Name)
+	}
+	return c
+}
+
+// HasUnit reports whether name is a configured unit.
+func (c *Core) HasUnit(name string) bool { return c.units[name] != nil }
+
+// capacity is what all units together may use.
+func (c *Core) capacity(s VRAMSnapshot) int { return s.TotalMiB - c.reserveMiB - s.ForeignMiB }
+
+func used(u *unitState, s VRAMSnapshot) int { return s.UsedMiB[u.cfg.Name] }
+
+// peak is max(learned, vram_mib). A unit with neither has an unknown peak and
+// is treated as needing the whole GPU, so it runs only with everything else
+// unloaded (design section 6).
+func (c *Core) peak(u *unitState, s VRAMSnapshot) int {
+	p := max(u.learned, u.cfg.VRAMMiB)
+	if p == 0 {
+		return c.capacity(s)
+	}
+	return p
+}
+
+func (u *unitState) busy(now time.Time) bool {
+	if u.phase != Loaded && u.phase != Starting {
+		return false
+	}
+	return u.inFlight > 0 || u.extBusy || now.Before(u.lastEnd.Add(u.cfg.Grace))
+}
+
+// reserved: max(peak, used) for a busy or starting unit, used otherwise.
+func (c *Core) reserved(u *unitState, now time.Time, s VRAMSnapshot) int {
+	if u.phase == Starting || u.busy(now) {
+		return max(c.peak(u, s), used(u, s))
+	}
+	return used(u, s)
+}
+
+func (c *Core) headroom(now time.Time, s VRAMSnapshot) int {
+	h := c.capacity(s)
+	for _, n := range c.order {
+		h -= c.reserved(c.units[n], now, s)
+	}
+	return h
+}
+
+// need is what admitting a request to u adds to the reservations.
+func (c *Core) need(u *unitState, q *queued, now time.Time, s VRAMSnapshot) int {
+	if u.phase == Starting || u.busy(now) {
+		return 0 // already reserved at max(peak, used)
+	}
+	if u.phase == Loaded && q.upgrade {
+		return 0 // an upgraded connection only needs the unit running
+	}
+	return max(0, c.peak(u, s)-used(u, s))
+}
+
+func (c *Core) evictable(u *unitState, now time.Time) bool {
+	return u.phase == Loaded && !u.busy(now) && !u.cfg.Pin && !now.Before(u.skipUntil)
+}
+
+func (q *queued) class(now time.Time) config.Priority {
+	if q.prio == config.Batch && now.Sub(q.arrived) < AgeToInteractive {
+		return config.Batch
+	}
+	return config.Interactive
+}
+
+// Enqueue adds a request. Its unit is "service/model" if that unit exists,
+// otherwise the service. It answers 507 at once when the unit can
+// never fit: peak > total − reserve_mib − foreign.
+func (c *Core) Enqueue(now time.Time, s VRAMSnapshot, req Request) (uint64, *Rejection) {
+	unit := UnitKey(req.Service, req.Model)
+	if c.units[unit] == nil {
+		unit = req.Service // no model units yet: the service is the unit
+	}
+	u := c.units[unit]
+	if u == nil {
+		return 0, &Rejection{Status: http.StatusNotFound, Reason: fmt.Sprintf("unknown service %q", req.Service)}
+	}
+	prio := req.Priority
+	if p, capa := c.peak(u, s), c.capacity(s); p > capa {
+		return 0, &Rejection{Status: http.StatusInsufficientStorage, Reason: fmt.Sprintf(
+			"%s needs %d MiB at peak, but the GPU has at most %d MiB for services (total %d − reserve %d − foreign %d)",
+			unit, p, capa, s.TotalMiB, c.reserveMiB, s.ForeignMiB)}
+	}
+	if prio != config.Batch {
+		prio = config.Interactive
+	}
+	c.nextID++
+	c.queue = append(c.queue, &queued{
+		id: c.nextID, unit: unit, service: req.Service, model: req.Model, prio: prio, upgrade: req.Upgrade,
+		arrived: now, expires: now.Add(u.cfg.QueueTimeout),
+	})
+	return c.nextID, nil
+}
+
+// Cancel withdraws a request that has not been admitted to the upstream yet
+// (still queued, or admitted and waiting for its unit to start). It returns
+// false if the request is unknown or already decided.
+func (c *Core) Cancel(now time.Time, id uint64) bool {
+	for i, q := range c.queue {
+		if q.id == id {
+			c.queue = append(c.queue[:i], c.queue[i+1:]...)
+			return true
+		}
+	}
+	for _, n := range c.order {
+		u := c.units[n]
+		for i, q := range u.waiters {
+			if q.id == id {
+				u.waiters = append(u.waiters[:i], u.waiters[i+1:]...)
+				c.endRequest(u, q.upgrade, now)
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (c *Core) endRequest(u *unitState, upgrade bool, now time.Time) {
+	u.lastUsed = now
+	if upgrade {
+		return
+	}
+	if u.inFlight > 0 {
+		u.inFlight--
+	}
+	if u.inFlight == 0 {
+		u.lastEnd = now
+	}
+}
+
+// Release ends an admitted request.
+func (c *Core) Release(now time.Time, unit string, upgrade bool) {
+	if u := c.units[unit]; u != nil {
+		c.endRequest(u, upgrade, now)
+	}
+}
+
+// StartDone reports the end of a start: err == nil once the unit is ready.
+// The requests waiting for it are admitted, or rejected with 502 and the
+// start reservation released.
+func (c *Core) StartDone(now time.Time, unit string, err error) {
+	u := c.units[unit]
+	if u == nil || u.phase != Starting {
+		return
+	}
+	waiters := u.waiters
+	u.waiters = nil
+	if err != nil {
+		u.phase = Stopped
+		for _, q := range waiters {
+			if !q.upgrade && u.inFlight > 0 {
+				u.inFlight--
+			}
+			c.out = append(c.out, Decision{Kind: DecideReject, ID: q.id, Unit: unit, Waited: now.Sub(q.arrived),
+				Rejection: &Rejection{Status: http.StatusBadGateway, Reason: fmt.Sprintf("starting %s failed: %v", unit, err)}})
+		}
+		return
+	}
+	u.phase = Loaded
+	u.lastUsed = now
+	if u.inFlight == 0 {
+		u.lastEnd = now
+	}
+	for _, q := range waiters {
+		c.out = append(c.out, Decision{Kind: DecideAdmit, ID: q.id, Unit: unit, Waited: now.Sub(q.arrived)})
+	}
+}
+
+// UnloadDone reports the end of an unload. On success the unit is stopped; the
+// caller's VRAM view must already show the released memory. On failure the
+// unit stays loaded and is skipped as an eviction candidate for
+// EvictRetryAfter.
+func (c *Core) UnloadDone(now time.Time, unit string, err error) {
+	u := c.units[unit]
+	if u == nil || u.phase != Unloading {
+		return
+	}
+	if err != nil {
+		u.phase = Loaded
+		u.skipUntil = now.Add(EvictRetryAfter)
+		return
+	}
+	u.phase = Stopped
+	u.extBusy = false
+}
+
+// SetBusy is the external busy signal (busy.probe, bead .5). Grace runs from
+// the moment it turns false.
+func (c *Core) SetBusy(now time.Time, unit string, busy bool) {
+	u := c.units[unit]
+	if u == nil || u.extBusy == busy {
+		return
+	}
+	u.extBusy = busy
+	u.lastUsed = now
+	if !busy {
+		u.lastEnd = now
+	}
+}
+
+// SetLearnedPeak sets the learned peak (footprint learning, bead .7).
+func (c *Core) SetLearnedPeak(unit string, mib int) {
+	if u := c.units[unit]; u != nil {
+		u.learned = mib
+	}
+}
+
+// SetRunning reconciles the phase with reality (startup, or a unit started or
+// stopped outside gpusched). It does nothing to a unit that is starting or
+// unloading.
+func (c *Core) SetRunning(now time.Time, unit string, running bool) {
+	u := c.units[unit]
+	if u == nil || u.phase == Starting || u.phase == Unloading {
+		return
+	}
+	switch {
+	case running && u.phase == Stopped:
+		u.phase = Loaded
+		u.lastUsed = now
+	case !running && u.phase == Loaded:
+		u.phase = Stopped
+		u.inFlight, u.extBusy = 0, false
+	}
+}
+
+// Phase returns a unit's phase.
+func (c *Core) Phase(unit string) Phase {
+	if u := c.units[unit]; u != nil {
+		return u.phase
+	}
+	return Stopped
+}
+
+// Evaluate runs the queue and the idle timers and returns every decision made
+// since the last call.
+func (c *Core) Evaluate(now time.Time, s VRAMSnapshot) []Decision {
+	for _, n := range c.order {
+		if u := c.units[n]; u.backfilled && u.phase != Starting && !u.busy(now) {
+			u.backfilled = false
+		}
+	}
+
+	// Queue timeouts.
+	kept := c.queue[:0]
+	for _, q := range c.queue {
+		if !now.Before(q.expires) {
+			u := c.units[q.unit]
+			c.out = append(c.out, Decision{Kind: DecideReject, ID: q.id, Unit: q.unit, Waited: now.Sub(q.arrived),
+				Rejection: &Rejection{Status: http.StatusServiceUnavailable, RetryAfter: c.waitEstimate(u),
+					Reason: fmt.Sprintf("%s: no VRAM within the queue timeout of %s", q.unit, u.cfg.QueueTimeout)}})
+			continue
+		}
+		kept = append(kept, q)
+	}
+	c.queue = kept
+
+	// Queue order: interactive (including aged batch) before batch, FIFO.
+	sort.SliceStable(c.queue, func(i, j int) bool {
+		ci, cj := c.queue[i].class(now), c.queue[j].class(now)
+		if ci != cj {
+			return ci == config.Interactive
+		}
+		return c.queue[i].id < c.queue[j].id
+	})
+
+	var head *queued
+	kept = c.queue[:0]
+	for _, q := range c.queue {
+		u := c.units[q.unit]
+		if head == nil {
+			if c.tryHead(q, u, now, s) {
+				continue
+			}
+			head = q
+			kept = append(kept, q)
+			continue
+		}
+		if c.tryBackfill(q, u, head, now, s) {
+			continue
+		}
+		kept = append(kept, q)
+	}
+	c.queue = kept
+
+	// Idle stop.
+	for _, n := range c.order {
+		u := c.units[n]
+		if u.phase != Loaded || u.cfg.Pin || u.cfg.IdleStopAfter <= 0 || u.busy(now) || c.hasQueued(n) {
+			continue
+		}
+		if !now.Before(lastActive(u).Add(u.cfg.IdleStopAfter)) {
+			u.phase = Unloading
+			c.out = append(c.out, Decision{Kind: DecideUnload, Unit: n, Reason: "idle"})
+		}
+	}
+
+	out := c.out
+	c.out = nil
+	return out
+}
+
+func lastActive(u *unitState) time.Time {
+	if u.lastEnd.After(u.lastUsed) {
+		return u.lastEnd
+	}
+	return u.lastUsed
+}
+
+func (c *Core) hasQueued(unit string) bool {
+	for _, q := range c.queue {
+		if q.unit == unit {
+			return true
+		}
+	}
+	return false
+}
+
+// waitEstimate is the Retry-After for a queue timeout. There are no job-time
+// statistics yet, so it is the unit's queue timeout.
+func (c *Core) waitEstimate(u *unitState) time.Duration {
+	if u.cfg.QueueTimeout > 0 {
+		return u.cfg.QueueTimeout
+	}
+	return time.Second
+}
+
+func (c *Core) admit(q *queued, u *unitState, now time.Time) {
+	if !q.upgrade {
+		u.inFlight++
+	}
+	u.lastUsed = now
+	switch u.phase {
+	case Stopped:
+		u.phase = Starting
+		u.waiters = append(u.waiters, q)
+		c.out = append(c.out, Decision{Kind: DecideStart, Unit: u.cfg.Name})
+	case Starting:
+		u.waiters = append(u.waiters, q)
+	default:
+		c.out = append(c.out, Decision{Kind: DecideAdmit, ID: q.id, Unit: u.cfg.Name, Waited: now.Sub(q.arrived)})
+	}
+}
+
+// tryHead admits the head if it fits, or starts the evictions that make it
+// fit. It returns true if the request was admitted.
+func (c *Core) tryHead(q *queued, u *unitState, now time.Time, s VRAMSnapshot) bool {
+	if u.phase == Unloading {
+		return false
+	}
+	need, room := c.need(u, q, now, s), c.headroom(now, s)
+	if need <= room {
+		c.admit(q, u, now)
+		return true
+	}
+	// Memory already on its way back from unloads in progress.
+	for _, n := range c.order {
+		if o := c.units[n]; o.phase == Unloading {
+			room += used(o, s)
+		}
+	}
+	if need <= room {
+		return false // wait for those unloads
+	}
+	var cands []*unitState
+	for _, n := range c.order {
+		if o := c.units[n]; o != u && c.evictable(o, now) {
+			cands = append(cands, o)
+		}
+	}
+	sort.SliceStable(cands, func(i, j int) bool { return cands[i].lastUsed.Before(cands[j].lastUsed) })
+	gain, pick := 0, 0
+	for pick < len(cands) && need > room+gain {
+		gain += used(cands[pick], s)
+		pick++
+	}
+	if need > room+gain {
+		return false // evicting everything would not be enough: wait
+	}
+	for _, o := range cands[:pick] {
+		o.phase = Unloading
+		c.out = append(c.out, Decision{Kind: DecideUnload, Unit: o.cfg.Name, Reason: "evict"})
+	}
+	return false
+}
+
+// tryBackfill admits q ahead of a blocked head when (1) q fits now without
+// evicting anything, and (2) the head would still fit once every busy unit and
+// eviction candidate released its memory, with q's unit (and every other unit
+// admitted by backfill that is still busy) held at its full reservation.
+func (c *Core) tryBackfill(q *queued, u *unitState, head *queued, now time.Time, s VRAMSnapshot) bool {
+	if u.phase == Unloading {
+		return false
+	}
+	if c.need(u, q, now, s) > c.headroom(now, s) {
+		return false
+	}
+	h := c.units[head.unit]
+	if u == h {
+		return false
+	}
+	held := c.peak(h, s)
+	for _, n := range c.order {
+		o := c.units[n]
+		if o == h {
+			continue
+		}
+		switch {
+		case o == u || (o.backfilled && (o.phase == Starting || o.busy(now))):
+			held += max(c.peak(o, s), used(o, s))
+		case o.cfg.Pin || o.phase == Stopped:
+			held += used(o, s)
+		}
+	}
+	if held > c.capacity(s) {
+		return false
+	}
+	c.admit(q, u, now)
+	u.backfilled = true
+	return true
+}
+
+// NextWake is the next time Evaluate may decide something without any other
+// event: a queue timeout, a batch request aging, a grace period or eviction
+// skip ending, or an idle stop. Zero if none.
+func (c *Core) NextWake(now time.Time) time.Time {
+	var next time.Time
+	consider := func(t time.Time) {
+		if t.After(now) && (next.IsZero() || t.Before(next)) {
+			next = t
+		}
+	}
+	for _, q := range c.queue {
+		consider(q.expires)
+		if q.prio == config.Batch {
+			consider(q.arrived.Add(AgeToInteractive))
+		}
+	}
+	for _, n := range c.order {
+		u := c.units[n]
+		if u.phase != Loaded {
+			continue
+		}
+		consider(u.lastEnd.Add(u.cfg.Grace))
+		consider(u.skipUntil)
+		if u.cfg.IdleStopAfter > 0 && !u.cfg.Pin {
+			consider(lastActive(u).Add(u.cfg.IdleStopAfter))
+		}
+	}
+	return next
+}
+
+// Status reports the GPU, the units and the queue in queue order.
+func (c *Core) Status(now time.Time, s VRAMSnapshot) Status {
+	st := Status{
+		GPU: &GPUStatus{
+			TotalMiB:    s.TotalMiB,
+			ForeignMiB:  s.ForeignMiB,
+			ReserveMiB:  c.reserveMiB,
+			HeadroomMiB: c.headroom(now, s),
+			UsedMiB:     s.ForeignMiB,
+		},
+		Services: []ServiceStatus{},
+		Queue:    []QueuedRequest{},
+	}
+	for _, n := range c.order {
+		u := c.units[n]
+		state := u.phase.String()
+		if u.phase == Loaded {
+			state = "idle"
+			if u.busy(now) {
+				state = "busy"
+			}
+		}
+		st.GPU.UsedMiB += used(u, s)
+		st.Services = append(st.Services, ServiceStatus{
+			Name:        n,
+			Listen:      u.cfg.Listen,
+			State:       state,
+			UsedMiB:     used(u, s),
+			PeakMiB:     c.peak(u, s),
+			LearnedMiB:  u.learned,
+			ReservedMiB: c.reserved(u, now, s),
+			InFlight:    u.inFlight,
+			Pinned:      u.cfg.Pin,
+		})
+	}
+	queue := append([]*queued(nil), c.queue...)
+	sort.SliceStable(queue, func(i, j int) bool {
+		ci, cj := queue[i].class(now), queue[j].class(now)
+		if ci != cj {
+			return ci == config.Interactive
+		}
+		return queue[i].id < queue[j].id
+	})
+	for _, q := range queue {
+		st.Queue = append(st.Queue, QueuedRequest{Service: q.service, Model: q.model, Priority: q.class(now), Age: now.Sub(q.arrived)})
+	}
+	return st
+}
