@@ -70,6 +70,20 @@ func TestLoadMinimalDefaults(t *testing.T) {
 	}
 }
 
+func svc2(lifecycle string) string {
+	return "services:\n  a: {listen: ':1', upstream: 'http://a:1', lifecycle: " + lifecycle + "}\n"
+}
+
+func TestCommandPidfile(t *testing.T) {
+	c, err := Parse([]byte(svc2("{driver: command, start: s, stop: t, pidfile: /run/a.pid}")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := c.Services["a"].Lifecycle.Pidfile; got != "/run/a.pid" {
+		t.Fatalf("pidfile = %q", got)
+	}
+}
+
 func TestParseErrors(t *testing.T) {
 	const svc = `
 services:
@@ -89,6 +103,8 @@ services:
 		{"docker without container", "services:\n  a: {listen: ':1', upstream: 'http://a:1', lifecycle: {driver: docker}}\n", "needs container"},
 		{"compose without service", "services:\n  a: {listen: ':1', upstream: 'http://a:1', lifecycle: {driver: compose, file: f}}\n", "needs service"},
 		{"command without stop", "services:\n  a: {listen: ':1', upstream: 'http://a:1', lifecycle: {driver: command, start: s}}\n", "needs stop"},
+		{"pidfile on docker", svc2("{driver: docker, container: c, pidfile: /run/a.pid}"), "pidfile applies to driver command only"},
+		{"relative pidfile", svc2("{driver: command, start: s, stop: t, pidfile: a.pid}"), "pidfile: must be an absolute path"},
 		{"missing listen", "services:\n  a: {upstream: 'http://a:1', lifecycle: {driver: none}}\n", "listen: required"},
 		{"bad upstream", "services:\n  a: {listen: ':1', upstream: 'a:1', lifecycle: {driver: none}}\n", "not an http(s) URL"},
 		{"duplicate listen", svc + "  b:\n    listen: \":8001\"\n    upstream: \"http://b:1\"\n    lifecycle: {driver: none}\n", "already used by services.a"},

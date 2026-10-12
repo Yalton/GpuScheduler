@@ -152,8 +152,8 @@ services:
 |---|---|---|---|
 | `docker` | `docker start` | `docker stop` | Container must already exist (created by compose or run) |
 | `compose` | `docker compose -f F up -d S` | `docker compose -f F stop S` | |
-| `systemd` | `systemctl start U` | `systemctl stop U` | System or `--user` units |
-| `command` | run `start` command | run `stop` command | Escape hatch for anything else |
+| `systemd` | `systemctl start U` | `systemctl stop U` | System or `--user` units; gpusched must run on the host (section 11) |
+| `command` | run `start` command | run `stop` command | Escape hatch for anything else. Optional `pidfile`: the root PID is read after start (polled briefly, the command may daemonize), registered for attribution, dropped on stop, and used for status |
 | `none` | already running | n/a | Only `unload` actions apply; used for Ollama, vLLM and similar |
 
 **Busy detection** decides when a job has finished. That is the moment its
@@ -396,6 +396,15 @@ curl localhost:9400/status
 
 Leave `vram_mib` out at first: gpusched learns each service's peak on its
 first runs (section 6).
+
+**Not in the container: the `systemd` driver.** The image cannot reach the
+host's systemd, and `systemctl --user` needs the user's own session bus, so
+gpusched must run on the host for any `driver: systemd` service. Inside a
+container (detected by `/.dockerenv`, `/run/.containerenv` or the container
+cgroup) gpusched checks `systemctl is-system-running` at startup and exits
+with an error if the config has a systemd service and the bus is
+unreachable. Docker, compose, command and none work in the container; give
+`command` services a `pidfile` so their VRAM is attributed.
 
 ## 12. Implementation plan (child beads)
 

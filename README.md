@@ -102,8 +102,8 @@ Without `unload`, a service is unloaded the way its driver stops it.
 |---|---|---|---|---|
 | `docker` | `container` | `docker start` | `docker stop` | The container must already exist |
 | `compose` | `file`, `service` | `docker compose -f <file> up -d <service>` | `docker compose -f <file> stop <service>` | The file path must be the same inside the container as on the host |
-| `systemd` | `unit`, `user` (`true` for a `--user` unit) | `systemctl start` | `systemctl stop` | Does not work from the container image: it cannot reach the host's systemd. Run gpusched on the host to use it |
-| `command` | `start`, `stop` | `sh -c "<start>"` | `sh -c "<stop>"` | Runs inside gpusched's container (or on the host if gpusched runs there). The service's VRAM is not attributed to it yet, so it counts as foreign |
+| `systemd` | `unit`, `user` (`true` for a `--user` unit) | `systemctl start` | `systemctl stop` | Needs gpusched on the host, not in the container image: the container cannot reach the host's systemd, and `systemctl --user` never works there. In a container gpusched exits at startup with an error if the config has a systemd service and `systemctl` cannot reach the bus |
+| `command` | `start`, `stop`, `pidfile` (optional) | `sh -c "<start>"` | `sh -c "<stop>"` | Runs inside gpusched's container (or on the host if gpusched runs there). With `pidfile` (absolute path, written by the service or its start command), gpusched reads the PID after start, attributes the process tree's VRAM to the service and uses the PID for status. Without it the service's VRAM counts as foreign (logged at startup) |
 | `none` | none | already running | n/a | Only `unload` actions apply; used for Ollama, vLLM and similar |
 
 ### Busy detection
@@ -189,4 +189,4 @@ A request is admitted when the service's expected peak minus what it already hol
 - A request for a model name that does not exist (a typo, or a model not pulled) creates a unit and can evict idle models before Ollama answers 404.
 - With pinned services, a request that could never fit next to them is not rejected at once: it waits at the head of the queue, blocks the requests behind it, and ends in a 503 at `queue_timeout`.
 - The `Retry-After` on a 503 is the service's `queue_timeout`, not an estimate from recent job times.
-- The `systemd` driver needs gpusched on the host, and ``command` services have their VRAM counted as foreign (see the driver table).
+- The `systemd` driver needs gpusched on the host, and `command` services without a `pidfile` have their VRAM counted as foreign (see the driver table).

@@ -20,6 +20,7 @@ import (
 	"gpusched/internal/attrib"
 	"gpusched/internal/config"
 	"gpusched/internal/gpu"
+	"gpusched/internal/lifecycle"
 )
 
 func main() {
@@ -47,6 +48,11 @@ func main() {
 	if *check {
 		fmt.Printf("%s: ok, %d services\n", *configPath, len(cfg.Services))
 		return
+	}
+
+	if err := lifecycle.CheckSystemd(context.Background(), cfg, lifecycle.HostCheck{}); err != nil {
+		log.Error("unsupported config", "err", err)
+		os.Exit(2)
 	}
 
 	dev, closeGPU, err := openGPU(cfg, *fakeGPU)

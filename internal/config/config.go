@@ -100,6 +100,7 @@ type Lifecycle struct {
 	User      bool   `yaml:"user"`      // systemd: a --user unit
 	Start     string `yaml:"start"`     // command
 	Stop      string `yaml:"stop"`      // command
+	Pidfile   string `yaml:"pidfile"`   // command: file holding the service's root PID (optional)
 }
 
 type Ready struct {
@@ -384,6 +385,12 @@ func (c *Config) validate() error {
 }
 
 func (l Lifecycle) validate() error {
+	if l.Pidfile != "" && l.Driver != "command" {
+		return fmt.Errorf("pidfile applies to driver command only, not %q", l.Driver)
+	}
+	if l.Pidfile != "" && !strings.HasPrefix(l.Pidfile, "/") {
+		return errors.New("pidfile: must be an absolute path")
+	}
 	need := func(field, v string) error {
 		if v == "" {
 			return fmt.Errorf("driver %s needs %s", l.Driver, field)
