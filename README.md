@@ -104,7 +104,7 @@ Without `unload`, a service is unloaded the way its driver stops it.
 | `compose` | `file`, `service` | `docker compose -f <file> up -d <service>` | `docker compose -f <file> stop <service>` | The file path must be the same inside the container as on the host |
 | `systemd` | `unit`, `user` (`true` for a `--user` unit) | `systemctl start` | `systemctl stop` | Does not work from the container image: it cannot reach the host's systemd. Run gpusched on the host to use it |
 | `command` | `start`, `stop` | `sh -c "<start>"` | `sh -c "<stop>"` | Runs inside gpusched's container (or on the host if gpusched runs there). The service's VRAM is not attributed to it yet, so it counts as foreign |
-| `none` | none | already running | n/a | Only `unload` actions apply; used for Ollama, vLLM and similar |
+| `none` | optional `container`, or `unit` (and `user`) | already running | n/a | Only `unload` actions apply; used for Ollama, vLLM and similar. `container` or `unit` is only an attribution hint: the VRAM of that container's or unit's processes counts as the service's instead of foreign. gpusched never starts or stops it |
 
 ### Busy detection
 
@@ -135,21 +135,25 @@ For a server that hosts several models, set `lifecycle: { driver: none }` and a 
 | `key` | Where the model name is in the request: `json:<jq path>`, for example `json:.model` |
 | `unload` | HTTP action that unloads one model; `{{.Model}}` is replaced by the name |
 | `loaded.probe` | `path` and `expr` (and optional `interval`, default `5s`); the expression returns the list of loaded model names. For Ollama, `/api/ps` with `[.models[].name]` |
+| `tags` | Optional path of the installed-model list, for Ollama `/api/tags`. With it, a request for a model that is not installed (a typo, or not pulled) gets no unit and goes straight to the server with no reservation, so Ollama answers 404 at once; and a model never loaded before starts from an estimate of its peak (file size plus 20%, plus 1 GiB) instead of the whole GPU. The list is cached and fetched again on a miss, at most every 2 s |
 | `vram_mib` | Map of model name to its peak MiB |
 
 ```yaml
 ollama:
   listen: ":11434"
   upstream: "http://127.0.0.1:11435"
-  lifecycle: { driver: none }
+  lifecycle: { driver: none, container: ollama }   # container: attribution hint only
   models:
     key: json:.model
     unload: { http: { method: POST, path: /api/generate, body: '{"model":"{{.Model}}","keep_alive":0}' } }
     loaded: { probe: { path: /api/ps, expr: '[.models[].name]' } }
+    tags: /api/tags
     vram_mib: { "qwen3:14b": 14400 }
 ```
 
 Move Ollama itself to the `upstream` port so gpusched can take over the port clients already use.
+
+Each loaded model's VRAM is the `size_vram` that `/api/ps` reports, and that size is also the model's learned peak until footprint learning has more. With the attribution hint, what the Ollama process holds beyond its models (a CUDA context per runner, about 450 MiB on mlbox) stays on the `ollama` unit; without it, it counts as foreign. While a model is loading and `/api/ps` does not list it yet, the VRAM the server gained since its start is counted on that model, and gpusched polls `/api/ps` every second, and right after each model request, until it is listed.
 
 ## Flags
 
@@ -184,9 +188,8 @@ A request is admitted when the service's expected peak minus what it already hol
 
 ## Known limitations
 
-- A service with `driver: none` and no `models` block (a single-model vLLM, say) has its process VRAM counted as foreign, and it is counted again as its own reservation while busy. Ollama with a `models` block is not affected.
-- A model that is not in `models.vram_mib` and has not been seen in Ollama's loaded list has an unknown peak, so the first request for it unloads everything else. Listing the models you use avoids this.
-- A request for a model name that does not exist (a typo, or a model not pulled) creates a unit and can evict idle models before Ollama answers 404.
+- A service with `driver: none` and no attribution hint (`container` or `unit`) has its process VRAM counted as foreign. Without a `models` block (a single-model vLLM, say), it is then counted again as its own reservation while busy.
+- Without `models.tags`, a model that is not in `models.vram_mib` and has not been seen in Ollama's loaded list has an unknown peak, so the first request for it unloads everything else; and a request for a model that does not exist creates a unit and can evict idle models before Ollama answers 404. With `models.tags`, the estimate for a model never loaded is only a guess: a long context can need more (qwen3:14b: estimate 11640 MiB, real 13708 at ctx 32768).
 - With pinned services, a request that could never fit next to them is not rejected at once: it waits at the head of the queue, blocks the requests behind it, and ends in a 503 at `queue_timeout`.
 - The `Retry-After` on a 503 is the service's `queue_timeout`, not an estimate from recent job times.
 - The `systemd` driver needs gpusched on the host, and ``command` services have their VRAM counted as foreign (see the driver table).

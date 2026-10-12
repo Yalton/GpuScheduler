@@ -138,11 +138,12 @@ services:
   ollama:
     listen: ":11434"
     upstream: "http://127.0.0.1:11435"
-    lifecycle: { driver: none }         # always running; models are the unit
+    lifecycle: { driver: none, container: ollama }  # always running; container: attribution hint
     models:                             # matched on the request's "model" field
       key: json:.model
       unload: { http: { method: POST, path: /api/generate, body: '{"model":"{{.Model}}","keep_alive":0}' } }
       loaded: { probe: { path: /api/ps, expr: '[.models[].name]' } }
+      tags: /api/tags                   # installed models: typo check, first estimate
       vram_mib: { "qwen3:14b": 14400, "mxbai-embed-large": 1100 }
 ```
 
@@ -154,7 +155,7 @@ services:
 | `compose` | `docker compose -f F up -d S` | `docker compose -f F stop S` | |
 | `systemd` | `systemctl start U` | `systemctl stop U` | System or `--user` units |
 | `command` | run `start` command | run `stop` command | Escape hatch for anything else |
-| `none` | already running | n/a | Only `unload` actions apply; used for Ollama, vLLM and similar |
+| `none` | already running | n/a | Only `unload` actions apply; used for Ollama, vLLM and similar. Optional `container` or `unit` (and `user`) is an attribution hint only (gpusched-nqb) |
 
 **Busy detection** decides when a job has finished. That is the moment its
 VRAM becomes reclaimable.
@@ -200,10 +201,40 @@ WebSocket does.
 
 **VRAM attribution.** gpusched maps each NVML process to a service through its
 cgroup (`docker-<id>.scope`, container ID to name) for docker and compose, the
-unit's cgroup for systemd, or the PID tree for `command`. Ollama models use
-the size that `/api/ps` reports for each loaded model. VRAM used by processes
-that are not mapped to any service counts as "foreign": gpusched never
-touches it, but it does reduce what is free.
+unit's cgroup for systemd, or the PID tree for `command`. A `none` service has
+nothing to match unless its lifecycle names a `container` or `unit` as an
+attribution hint (gpusched-nqb); that is matched like docker or systemd and is
+never started or stopped. VRAM used by processes that are not mapped to any
+service counts as "foreign": gpusched never touches it, but it does reduce
+what is free.
+
+Ollama models use the `size_vram` that `/api/ps` reports for each loaded
+model. The server process holds that same memory, so the models' total is
+taken back from the service unit (with the hint) or from foreign (without),
+and what is left there is the server's own overhead: about 450 MiB per runner
+on mlbox (qwen3:14b: 13708 MiB `size_vram`, 14154 MiB in NVML). With the hint
+that overhead sits on the pinned service unit instead of shrinking the
+capacity as foreign.
+
+A model that was started (a cold load) but that `/api/ps` does not list yet is
+loading. The server's remainder (service unit plus foreign, after the listed
+models) is recorded at its start, and whatever it grows by is counted on the
+loading model, so the runner is not counted both outside and in the model's
+reservation (gpusched-3ab: on mlbox this once evicted an idle whisper for
+nothing). The tracker polls `/api/ps` at once on a start, every second while a
+model is loading, and right after each model request ends (debounced to one
+probe per 250 ms), so the window is short.
+
+**Installed models (`models.tags`).** With `tags: /api/tags`, a request is
+checked against the installed models (cached; on a miss the list is fetched
+again, at most every 2 s, waiting for that if needed so a model pulled a
+moment ago is not mistaken for a typo). A model that is not installed gets no
+unit: the request goes to the service unit as a light request, with no
+reservation, and Ollama answers 404 at once instead of after the GPU was
+cleared for it (gpusched-741). If the list cannot be fetched, the model counts
+as installed. Models in `vram_mib` are checked too (one may have been
+removed from the server). Model-less requests and models listed by
+`/api/ps` are not checked.
 
 ## 5. Admission, eviction and queueing
 
@@ -269,9 +300,9 @@ If X does not fit:
 **Requests that can never fit** (`vram_mib(X) > total − reserve_mib`) are
 answered `507` at once, with the numbers in the body. A peak that is only
 above the current `total − reserve_mib − foreign` is capped there: the unit
-waits for the whole GPU, because foreign VRAM moves (on mlbox an Ollama
-runner holds about 450 MiB more than `/api/ps` reports, which counts as
-foreign until the model unloads).
+waits for the whole GPU, because foreign VRAM moves (other processes come and
+go; without an attribution hint, an Ollama runner's overhead of about 450 MiB
+beyond `size_vram` counts as foreign until the model unloads).
 
 **Idle stop.** An idle service is stopped after `idle_stop_after` even if no
 other service needs the room. This matches Sablier's 30 minutes today. Set it
@@ -294,6 +325,13 @@ ready. A start failure answers `502` and releases the reservation.
 - The config `vram_mib` is a floor and the initial guess. For an unknown
   service with no `vram_mib`, the first request is admitted only when the GPU
   has nothing else loaded and idle, so that its peak can be learned safely.
+- Ollama models are seeded before any job is learned (gpusched-wxt): a model's
+  learned peak is at least the largest `size_vram` `/api/ps` has reported for
+  it. A model never loaded and not in `vram_mib` starts, with `models.tags`,
+  from an estimate: its file size plus 20%, plus 1 GiB for the context. The
+  estimate is replaced by `size_vram` once the model is listed, even if lower.
+  It can be low for long contexts (qwen3:14b: 11640 estimated, 13708 real at
+  ctx 32768), so list models you use in `vram_mib`.
 - Learned values are saved to the state file and shown at `/status`. Nobody
   has to hand-measure a table like the one in section 1.
 - If a job goes past its reservation and the GPU runs low, gpusched only logs

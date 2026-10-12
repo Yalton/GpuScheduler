@@ -79,7 +79,10 @@ services:
     # Ollama's container joins sablier-net; its own host port moved to
     # 127.0.0.1:11437 (11435 is taken by localai-compat on mlbox).
     upstream: "http://ollama-ollama-1:11434"
-    lifecycle: { driver: none }
+    # container: attribution hint only (gpusched-nqb). The Ollama process's
+    # VRAM beyond its models' size_vram (about 450 MiB per runner) then counts
+    # on the pinned ollama unit instead of foreign. Never started or stopped.
+    lifecycle: { driver: none, container: ollama-ollama-1 }
     priority: interactive
     queue_timeout: 120s
     busy: { grace: 10s }      # applies to every model unit too
@@ -89,6 +92,10 @@ services:
       key: json:.model
       unload: { http: { method: POST, path: /api/generate, body: '{"model":"{{.Model}}","keep_alive":0}' } }
       loaded: { probe: { path: /api/ps, expr: '[.models[].name]' } }
+      # A model that is not installed passes through unreserved (Ollama 404s);
+      # a never-loaded one starts from its file size + 20% + 1 GiB
+      # (gpusched-741, gpusched-wxt). muse-glimmer below is checked too.
+      tags: /api/tags
       vram_mib:
         "qwen3:14b": 14400              # 14328 at ctx 32768
         "mxbai-embed-large:latest": 1100  # 1020

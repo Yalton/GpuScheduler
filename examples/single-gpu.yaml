@@ -61,12 +61,18 @@ services:
   ollama:
     listen: ":11434"                          # the port clients already use
     upstream: "http://127.0.0.1:11435"        # move Ollama itself here
-    lifecycle: { driver: none }
+    # Ollama in a container named "ollama": the hint maps its VRAM to this
+    # service (never started or stopped). Use unit: ollama.service for a
+    # systemd install, or leave it out to count the server's overhead as foreign.
+    lifecycle: { driver: none, container: ollama }
     models:
       key: json:.model
       unload: { http: { method: POST, path: /api/generate, body: '{"model":"{{.Model}}","keep_alive":0}' } }
       loaded: { probe: { path: /api/ps, expr: '[.models[].name]' } }
-      # Models not listed here start with an unknown peak, which makes
-      # gpusched unload everything else before the first request. List the
-      # ones you use.
+      # Installed models: a typo gets a 404 without clearing the GPU, and a
+      # model never loaded starts from its file size + 20% + 1 GiB.
+      tags: /api/tags
+      # Models not listed here start from that estimate (or, without tags,
+      # an unknown peak, which unloads everything else before the first
+      # request). List the ones you use.
       vram_mib: { "qwen3:14b": 14400, "mxbai-embed-large": 1100 }

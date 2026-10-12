@@ -8,7 +8,10 @@
 //     lifecycle.service and lifecycle.file;
 //   - systemd: its cgroup is in the service's unit (system or --user);
 //   - command: it is, or descends from, a root PID registered with
-//     RegisterRoot by the command driver.
+//     RegisterRoot by the command driver;
+//   - none: only with an attribution hint, lifecycle.container (matched as for
+//     docker) or lifecycle.unit (as for systemd). The hint is used for
+//     attribution only; driver none never starts or stops anything.
 //
 // VRAM of every other process, and device memory that NVML does not list
 // against any process, counts as foreign.
@@ -47,7 +50,7 @@ type Resolver struct {
 	docker     ContainerLister
 	minRefresh time.Duration
 	now        func() time.Time
-	services   []*config.Service // sorted by name; driver none left out
+	services   []*config.Service // sorted by name; driver none without a hint left out
 
 	mu          sync.Mutex
 	containers  map[string]Container // by full ID
@@ -77,7 +80,7 @@ func New(cfg *config.Config, opts Options) *Resolver {
 	}
 	if cfg != nil {
 		for _, name := range cfg.ServiceNames() {
-			if s := cfg.Services[name]; s != nil && s.Lifecycle.Driver != "none" {
+			if s := cfg.Services[name]; s != nil && (s.Lifecycle.Driver != "none" || hasHint(s.Lifecycle)) {
 				r.services = append(r.services, s)
 			}
 		}
@@ -217,9 +220,24 @@ func parentPID(procRoot string, pid int) (int, error) {
 	return strconv.Atoi(f[1])
 }
 
+// hasHint reports whether a driver-none lifecycle names a container or unit to
+// attribute VRAM by (gpusched-nqb).
+func hasHint(l config.Lifecycle) bool { return l.Container != "" || l.Unit != "" }
+
 func matches(s *config.Service, o Owner) bool {
 	l := s.Lifecycle
-	switch l.Driver {
+	driver := l.Driver
+	if driver == "none" {
+		switch {
+		case l.Container != "":
+			driver = "docker"
+		case l.Unit != "":
+			driver = "systemd"
+		default:
+			return false
+		}
+	}
+	switch driver {
 	case "docker":
 		if o.ContainerID == "" {
 			return false

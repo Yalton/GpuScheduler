@@ -91,13 +91,18 @@ type Service struct {
 
 // Lifecycle says how to start and stop a service. Which fields apply depends
 // on Driver.
+//
+// With driver none, container or unit (with user) may be set as an
+// attribution hint: gpusched then maps the processes of that container or
+// systemd unit to the service for VRAM attribution (design section 4,
+// gpusched-nqb), and never starts or stops it.
 type Lifecycle struct {
 	Driver    string `yaml:"driver"`    // docker | compose | systemd | command | none
-	Container string `yaml:"container"` // docker
+	Container string `yaml:"container"` // docker; none: attribution hint
 	File      string `yaml:"file"`      // compose
 	Service   string `yaml:"service"`   // compose
-	Unit      string `yaml:"unit"`      // systemd
-	User      bool   `yaml:"user"`      // systemd: a --user unit
+	Unit      string `yaml:"unit"`      // systemd; none: attribution hint
+	User      bool   `yaml:"user"`      // systemd (and none with unit): a --user unit
 	Start     string `yaml:"start"`     // command
 	Stop      string `yaml:"stop"`      // command
 }
@@ -171,9 +176,16 @@ func (a *Action) UnmarshalYAML(n *yaml.Node) error {
 // Models makes each model of a multi-model server (Ollama, vLLM) its own
 // schedulable unit.
 type Models struct {
-	Key     string         `yaml:"key"` // json:<jq path> into the request body
-	Unload  Action         `yaml:"unload"`
-	Loaded  *Loaded        `yaml:"loaded"`
+	Key    string  `yaml:"key"` // json:<jq path> into the request body
+	Unload Action  `yaml:"unload"`
+	Loaded *Loaded `yaml:"loaded"`
+	// Tags is the path of the server's list of installed models in Ollama's
+	// /api/tags shape ({"models":[{"name","model","size"}]}). With it, a
+	// request for a model that is not installed gets no unit and passes
+	// through to the server unreserved (it answers 404), and a model never
+	// loaded before gets a first peak estimate from its file size
+	// (gpusched-741, gpusched-wxt).
+	Tags    string         `yaml:"tags"`
 	VRAMMiB map[string]int `yaml:"vram_mib"`
 }
 
@@ -368,6 +380,9 @@ func (c *Config) validate() error {
 			} else if err := m.Unload.validate(""); err != nil {
 				fail("%s.models.unload: %v", at, err)
 			}
+			if m.Tags != "" && !strings.HasPrefix(m.Tags, "/") {
+				fail("%s.models.tags: must start with /", at)
+			}
 			if m.Loaded != nil {
 				if err := m.Loaded.Probe.validate(); err != nil {
 					fail("%s.models.loaded.probe: %v", at, err)
@@ -400,7 +415,17 @@ func (l Lifecycle) validate() error {
 	case "command":
 		return errors.Join(need("start", l.Start), need("stop", l.Stop))
 	case "none":
-		return nil
+		var errs []error
+		if l.Container != "" && l.Unit != "" {
+			errs = append(errs, errors.New("driver none: set container or unit as an attribution hint, not both"))
+		}
+		if l.User && l.Unit == "" {
+			errs = append(errs, errors.New("driver none: user needs unit"))
+		}
+		if l.File != "" || l.Service != "" || l.Start != "" || l.Stop != "" {
+			errs = append(errs, errors.New("driver none: only container or unit (with user) may be set, as an attribution hint"))
+		}
+		return errors.Join(errs...)
 	case "":
 		return errors.New("driver: required (docker, compose, systemd, command or none)")
 	default:

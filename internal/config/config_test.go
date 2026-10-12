@@ -105,6 +105,10 @@ services:
 		{"empty passthrough matcher", svc + "    passthrough: [{}]\n", "passthrough[0]: needs method, path or both"},
 		{"passthrough path", svc + "    passthrough: [{path: history}]\n", "passthrough[0].path: must start with /"},
 		{"passthrough method", svc + "    passthrough: [{method: FETCH}]\n", `passthrough[0].method "FETCH"`},
+		{"none hint container and unit", "services:\n  a: {listen: ':1', upstream: 'http://a:1', lifecycle: {driver: none, container: c, unit: u}}\n", "not both"},
+		{"none hint user without unit", "services:\n  a: {listen: ':1', upstream: 'http://a:1', lifecycle: {driver: none, user: true}}\n", "user needs unit"},
+		{"none with start", "services:\n  a: {listen: ':1', upstream: 'http://a:1', lifecycle: {driver: none, start: s}}\n", "only container or unit"},
+		{"models tags path", "services:\n  a: {listen: ':1', upstream: 'http://a:1', lifecycle: {driver: none}, models: {key: json:.model, unload: {http: {path: /x}}, tags: api/tags}}\n", "models.tags: must start with /"},
 		{"passthrough unknown key", svc + "    passthrough: [{prefix: /x}]\n", "field prefix not found"},
 	}
 	for _, tt := range tests {
@@ -117,6 +121,33 @@ services:
 				t.Fatalf("error = %v\nwant it to contain %q", err, tt.want)
 			}
 		})
+	}
+}
+
+func TestNoneAttributionHint(t *testing.T) {
+	c, err := Parse([]byte(`
+services:
+  ollama:
+    listen: ":1"
+    upstream: "http://a:1"
+    lifecycle: { driver: none, container: ollama-ollama-1 }
+    models: { key: json:.model, unload: {http: {path: /x}}, tags: /api/tags }
+  vllm:
+    listen: ":2"
+    upstream: "http://a:2"
+    lifecycle: { driver: none, unit: vllm.service, user: true }
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if l := c.Services["ollama"].Lifecycle; l.Container != "ollama-ollama-1" {
+		t.Errorf("ollama lifecycle %+v", l)
+	}
+	if l := c.Services["vllm"].Lifecycle; l.Unit != "vllm.service" || !l.User {
+		t.Errorf("vllm lifecycle %+v", l)
+	}
+	if got := c.Services["ollama"].Models.Tags; got != "/api/tags" {
+		t.Errorf("models.tags = %q", got)
 	}
 }
 

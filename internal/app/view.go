@@ -15,7 +15,7 @@ import (
 // models.Tracker.Attribute (gpusched-nqb). The merged snapshot is computed
 // when a sample or a tracker poll arrives, never inside Snapshot, so the
 // broker (which calls Snapshot under its lock) never waits on a tracker's
-// lock: Tracker.Model holds its own lock while it calls Broker.AddUnit.
+// lock, and Attribute stays off the broker's lock path.
 type view struct {
 	trackers []*models.Tracker
 
