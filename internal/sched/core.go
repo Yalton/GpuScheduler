@@ -21,6 +21,13 @@ const EvictRetryAfter = 30 * time.Second
 // MaxRetryAfter caps the Retry-After of a queue timeout (gpusched-5lk).
 const MaxRetryAfter = 10 * time.Minute
 
+// NeverFitsHold is how long a queued request must stay unable to ever fit,
+// with no unload in progress, before it is answered 507 (gpusched-3rl). VRAM
+// that an unloaded Ollama model's runner still holds for about a second lands
+// on the pinned service unit, so a request that is about to fit can look as
+// if it never will.
+const NeverFitsHold = 5 * time.Second
+
 // jobHistory is how many finished job durations the rolling mean covers.
 const jobHistory = 8
 
@@ -217,6 +224,9 @@ type queued struct {
 	light   bool
 	arrived time.Time
 	expires time.Time
+	// neverSince: since when the request has been unable to ever fit with no
+	// unload in progress (zero = it can fit, or an unload is running).
+	neverSince time.Time
 }
 
 // Core is the scheduler's decision logic: no goroutines, no I/O, no clock.
@@ -368,12 +378,21 @@ func (c *Core) Enqueue(now time.Time, s VRAMSnapshot, req Request) (uint64, *Rej
 }
 
 // pinnedUsed is the VRAM that pinned units other than u hold. Nothing can
-// unload them to make room (gpusched-3is).
+// unload them to make room (gpusched-3is). Each counts at most its own peak,
+// max(learned, vram_mib), when it has one: what it holds above that is
+// transient (an unloaded Ollama model's runner frees its memory about a
+// second after /api/ps stops listing it, and until then it is attributed to
+// the pinned ollama unit, gpusched-3rl). Normal headroom still counts all of
+// it, so a request only waits a moment for it.
 func (c *Core) pinnedUsed(u *unitState, s VRAMSnapshot) int {
 	n := 0
 	for _, name := range c.order {
 		if o := c.units[name]; o != u && o.cfg.Pin {
-			n += used(o, s)
+			v := used(o, s)
+			if p := max(o.learned, o.cfg.VRAMMiB); p > 0 {
+				v = min(v, p)
+			}
+			n += v
 		}
 	}
 	return n
@@ -634,10 +653,24 @@ func (c *Core) Evaluate(now time.Time, s VRAMSnapshot) []Decision {
 	c.queue = kept
 
 	// Requests that can no longer fit, because pinned units now hold more
-	// (gpusched-3is): 507, not a wait for the queue timeout.
+	// (gpusched-3is): 507, not a wait for the queue timeout. Only once that
+	// has held for NeverFitsHold with no unload in progress, since memory on
+	// its way back can briefly sit on a pinned unit (gpusched-3rl).
+	unloading := false
+	for _, n := range c.order {
+		if c.units[n].phase == Unloading {
+			unloading = true
+		}
+	}
 	kept = c.queue[:0]
 	for _, q := range c.queue {
-		if rej := c.neverFits(c.units[q.unit], q.upgrade, q.light, s); rej != nil {
+		rej := c.neverFits(c.units[q.unit], q.upgrade, q.light, s)
+		switch {
+		case rej == nil || unloading:
+			q.neverSince = time.Time{}
+		case q.neverSince.IsZero():
+			q.neverSince = now
+		case !now.Before(q.neverSince.Add(NeverFitsHold)):
 			c.out = append(c.out, Decision{Kind: DecideReject, ID: q.id, Unit: q.unit, Waited: now.Sub(q.arrived), Rejection: rej})
 			continue
 		}
@@ -949,7 +982,7 @@ func (c *Core) tryBackfill(q *queued, u *unitState, head *queued, now time.Time,
 }
 
 // NextWake is the next time Evaluate may decide something without any other
-// event: a queue timeout, a batch request aging, a grace period or eviction
+// event: a queue timeout, a never-fits hold ending, a batch request aging, a grace period or eviction
 // skip ending, or an idle stop. Zero if none.
 func (c *Core) NextWake(now time.Time) time.Time {
 	var next time.Time
@@ -960,6 +993,9 @@ func (c *Core) NextWake(now time.Time) time.Time {
 	}
 	for _, q := range c.queue {
 		consider(q.expires)
+		if !q.neverSince.IsZero() {
+			consider(q.neverSince.Add(NeverFitsHold))
+		}
 		if q.prio == config.Batch {
 			consider(q.arrived.Add(AgeToInteractive))
 		}

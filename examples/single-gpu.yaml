@@ -65,6 +65,10 @@ services:
     # service (never started or stopped). Use unit: ollama.service for a
     # systemd install, or leave it out to count the server's overhead as foreign.
     lifecycle: { driver: none, container: ollama }
+    # With the hint, set the server's own VRAM (without models; about 450 MiB
+    # on an RTX 4090) plus margin: a model's memory that the runner still
+    # holds just after its unload then does not count as permanent.
+    vram_mib: 600
     models:
       key: json:.model
       unload: { http: { method: POST, path: /api/generate, body: '{"model":"{{.Model}}","keep_alive":0}' } }

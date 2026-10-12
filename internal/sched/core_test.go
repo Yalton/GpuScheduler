@@ -30,6 +30,8 @@ var specs = map[string]spec{
 	"kokoro":  {1258, 1258},
 	"speaker": {2564, 2564},
 	"a1111":   {2874, 506},
+	"ollama":  {450, 450},     // the server alone (gpusched-3rl)
+	"qwen3":   {14317, 13872}, // an Ollama model unit
 }
 
 var t0 = time.Date(2026, 10, 12, 12, 0, 0, 0, time.UTC)
@@ -1137,11 +1139,107 @@ func TestPinnedUsageMakesNeverFit507(t *testing.T) {
 		}
 		s.used["whisper"] = 5000
 		s.eval()
+		// Not at once: the condition must hold for NeverFitsHold
+		// (gpusched-3rl).
+		if w := s.c.NextWake(s.now); !w.Equal(s.now.Add(NeverFitsHold)) {
+			t.Fatalf("NextWake = %s, want +%s", w.Sub(s.now), NeverFitsHold)
+		}
+		s.advance(NeverFitsHold - time.Second)
+		if s.rejected[wan] != nil {
+			t.Fatal("rejected before NeverFitsHold")
+		}
+		s.advance(time.Second)
 		if r := s.rejected[wan]; r == nil || r.Status != http.StatusInsufficientStorage {
 			t.Fatalf("rejection = %+v, want 507", r)
 		}
 		if len(s.c.queue) != 0 {
 			t.Fatalf("queue = %d, want empty", len(s.c.queue))
+		}
+	})
+}
+
+// gpusched-3rl: evicting an Ollama model must not 507 the request it makes
+// room for. /api/ps stops listing the model before its runner frees the
+// memory, and for about a second that memory is attributed to the pinned
+// ollama service unit.
+func TestEvictedModelMemoryOnPinnedUnitIsNotNeverFits(t *testing.T) {
+	setup := func(t *testing.T) (*sim, uint64) {
+		units := append(testUnits(nil),
+			UnitConfig{Name: "ollama", VRAMMiB: 600, Pin: true, QueueTimeout: 120 * time.Second, Grace: 10 * time.Second},
+			UnitConfig{Name: "qwen3", VRAMMiB: 14400, QueueTimeout: 120 * time.Second, Grace: 10 * time.Second})
+		s := newSim(t, units)
+		s.used["ollama"] = 450 // the server's own overhead
+		s.c.SetRunning(s.now, "ollama", true)
+		s.load("qwen3")
+		s.advance(15 * time.Second) // past qwen3's grace
+		ace := s.req("ace", config.Batch)
+		if !slices.Equal(s.unloads, []string{"qwen3"}) {
+			t.Fatalf("unloads = %v, want [qwen3]", s.unloads)
+		}
+		// The unload ends: qwen3 is gone from /api/ps, but its runner still
+		// holds the memory, now attributed to the ollama unit.
+		s.used["ollama"] = 450 + specs["qwen3"].held
+		s.unloaded("qwen3", nil)
+		return s, ace
+	}
+	check := func(t *testing.T, s *sim, ace uint64) {
+		t.Helper()
+		if r := s.rejected[ace]; r != nil {
+			t.Fatalf("ace rejected: %+v", r)
+		}
+		s.mustAdmitted(ace, false) // it waits for the memory
+		s.used["ollama"] = 450     // the runner exits
+		s.eval()
+		s.settle()
+		s.mustAdmitted(ace, true)
+		if r := s.rejected[ace]; r != nil {
+			t.Fatalf("ace rejected: %+v", r)
+		}
+	}
+	t.Run("pinned unit capped at its peak", func(t *testing.T) {
+		s, ace := setup(t)
+		s.advance(time.Second)
+		check(t, s, ace)
+	})
+	t.Run("hold when the pinned unit's learned peak is inflated", func(t *testing.T) {
+		s, ace := setup(t)
+		s.c.SetLearnedPeak("ollama", 450+specs["qwen3"].held) // cap does not help
+		s.eval()
+		s.advance(NeverFitsHold - time.Second)
+		check(t, s, ace)
+	})
+	t.Run("still 507 at enqueue when pinned peak itself is too big", func(t *testing.T) {
+		s, _ := setup(t)
+		s.used["ollama"] = 450
+		s.eval()
+		s.c.SetLearnedPeak("ollama", 6000)
+		s.used["ollama"] = 6000
+		_, rej := s.c.Enqueue(s.now, s.snap(), Request{Service: "wan"})
+		if rej == nil || rej.Status != http.StatusInsufficientStorage {
+			t.Fatalf("rejection = %+v, want 507", rej)
+		}
+	})
+	t.Run("no 507 while an unload is in progress", func(t *testing.T) {
+		pin := func(u *UnitConfig) { u.Pin = u.Name == "whisper" }
+		s := newSim(t, testUnits(pin))
+		s.c.SetRunning(s.now, "whisper", true) // pinned, holding nothing yet
+		s.load("kokoro")
+		s.advance(2 * time.Minute)
+		wan := s.req("wan", config.Interactive)
+		if !s.pendingU["kokoro"] {
+			t.Fatalf("unloads = %v, want kokoro evicted for wan", s.unloads)
+		}
+		// While kokoro unloads, the pinned whisper grows so that wan can
+		// never fit.
+		s.used["whisper"] = 5000
+		s.advance(2 * NeverFitsHold)
+		if s.rejected[wan] != nil {
+			t.Fatal("rejected while an unload is in progress")
+		}
+		s.unloaded("kokoro", nil)
+		s.advance(NeverFitsHold)
+		if r := s.rejected[wan]; r == nil || r.Status != http.StatusInsufficientStorage {
+			t.Fatalf("rejection = %+v, want 507", r)
 		}
 	})
 }

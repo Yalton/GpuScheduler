@@ -316,9 +316,16 @@ If X does not fit:
 answered `507` at once, with the numbers in the body. VRAM held by pinned
 services cannot be freed by eviction, so it counts: a request is also `507`
 when `vram_mib(X) > total − reserve_mib − Σ used(pinned services other than
-X)` (gpusched-3is). Queued requests are re-checked on every evaluation and
-get the same `507` when pinned usage grows, instead of blocking the queue
-until their timeout. A peak that is only
+X)` (gpusched-3is). A pinned unit counts there at most at its own peak,
+`max(learned, vram_mib)`, when it has one: memory above that is transient.
+On mlbox, `/api/ps` stops listing an unloaded Ollama model about a second
+before its runner frees the memory, and with the attribution hint that memory
+sits on the pinned ollama unit meanwhile (gpusched-3rl); normal headroom
+still counts all of it, so the request just waits that second. Queued
+requests are re-checked on every evaluation and get the same `507` when
+pinned usage grows, instead of blocking the queue until their timeout, but
+only once the condition has held for 5 s (`NeverFitsHold`) with no unload in
+progress; at enqueue the check is immediate. A peak that is only
 above the current `total − reserve_mib − foreign` is capped there: the unit
 waits for the whole GPU, because foreign VRAM moves (other processes come and
 go; without an attribution hint, an Ollama runner's overhead of about 450 MiB
