@@ -45,6 +45,10 @@ services:
       # ComfyUI /queue lists running and pending jobs as arrays.
       probe: { path: /queue, expr: '(.queue_running + .queue_pending) | length > 0' }
       grace: 2m                               # keep the model through short pauses in a web UI session
+    # With a busy.probe, GET and HEAD (status polls such as /history, page
+    # loads) pass straight through while ComfyUI runs: they need no VRAM.
+    # Write the list out to change it, or [] to turn it off:
+    # passthrough: [{ method: GET }, { method: HEAD }]
     # ComfyUI keeps VRAM after a job. POST /free drops it in about a second,
     # which is much cheaper than a cold start, so try it before stopping.
     unload:

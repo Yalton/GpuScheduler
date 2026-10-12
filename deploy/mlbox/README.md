@@ -60,9 +60,12 @@ bash ~/Documents/Docker/gpusched/smoke.sh kokoro whisper  # or no args for all
 Services start on the first request and stop after 30 min idle, or sooner
 when another request needs the VRAM. A request that waits gets an
 `X-GPU-Wait-Ms` response header. Whisper, Kokoro and speaker give up with
-`503` after 35 s in the queue. A service stays busy for 60 s after its last
-request (`busy_grace`), so an interactive request can wait up to about a
-minute behind a service that has just finished.
+`503` after 35 s in the queue. Whisper, Kokoro, speaker and Ollama stay busy
+for 10 s after their last request (`busy.grace`), the web UIs (A1111,
+ComfyUI) and ACE-Step for 60 s; an interactive request does not wait for
+another service's grace (gpusched-26j). GET and HEAD requests to a running
+A1111, ComfyUI, ACE-Step or Ollama pass straight through without a VRAM
+reservation (`passthrough`, gpusched-ckd), so status polls never queue.
 
 ## Updating gpusched
 
@@ -112,8 +115,9 @@ the `gpusched_gpusched-state` volume.
 ssh yalt@192.168.50.210 bash ~/Documents/Docker/gpusched/rollback.sh
 ```
 
-It uses the newest `~/gpusched-backup-*/` (or the directory you pass). It
-stops and removes the gpusched container (the state volume stays), restores
+It uses the newest `~/gpusched-backup-*/` that has a `files/` directory (or the
+directory you pass), so later backups of gpusched's own files (such as
+`~/gpusched-backup-*-ckd/`) are skipped. It stops and removes the gpusched container (the state volume stays), restores
 the four files, recreates Ollama on `0.0.0.0:11434` without `sablier-net`,
 and recreates Traefik + Sablier with the six ports. Then check one request
 per service through the old ports:

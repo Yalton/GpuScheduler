@@ -66,13 +66,14 @@ type sim struct {
 	starts   []string // every start decision, in order
 	unloads  []string // every unload decision, in order
 	pendingU map[string]bool
+	light    map[uint64]bool // admitted as light (passthrough)
 }
 
 func newSim(t *testing.T, units []UnitConfig) *sim {
 	return &sim{
 		t: t, c: NewCore(reserveMiB, units), now: t0, used: map[string]int{}, foreign: foreignMiB,
 		units: map[uint64]string{}, running: map[uint64]bool{}, rejected: map[uint64]*Rejection{},
-		starting: map[string]bool{}, pendingU: map[string]bool{},
+		starting: map[string]bool{}, pendingU: map[string]bool{}, light: map[uint64]bool{},
 	}
 }
 
@@ -85,16 +86,46 @@ func (s *sim) snap() VRAMSnapshot {
 }
 
 // eval runs Evaluate, checks the invariants, and applies the decisions.
+//
+// Invariants: a unit with requests in flight, a busy signal, or a start in
+// progress is never unloaded. A unit that is only in busy.grace is unloaded
+// only as an eviction for an interactive request (gpusched-26j), never by idle
+// stop and never for a batch request, unless an interactive request ended its
+// grace earlier in the same evaluation (DecideEndGrace). A light admission goes to a loaded unit
+// and changes nothing in it.
 func (s *sim) eval() {
 	s.t.Helper()
-	busy := map[string]bool{}
+	active, grace := map[string]bool{}, map[string]bool{}
 	for n, u := range s.c.units {
-		busy[n] = u.busy(s.now) || u.phase == Starting
+		active[n] = u.active() || u.phase == Starting
+		grace[n] = u.busy(s.now) && !active[n]
 	}
+	interactiveFor := map[string]bool{}
+	for _, q := range s.c.queue {
+		if q.class(s.now) == config.Interactive {
+			interactiveFor[q.unit] = true
+		}
+	}
+	endedGrace := map[string]bool{}
 	for _, d := range s.c.Evaluate(s.now, s.snap()) {
 		switch d.Kind {
+		case DecideEndGrace:
+			if !grace[d.Unit] || !interactiveFor[d.For] {
+				s.t.Fatalf("%s: ended grace of %s (in grace %v) for %q, not an interactive request", s.now.Sub(t0), d.Unit, grace[d.Unit], d.For)
+			}
+			endedGrace[d.Unit] = true
 		case DecideAdmit:
 			s.admitted = append(s.admitted, d.ID)
+			if d.Light {
+				u := s.c.units[d.Unit]
+				// Loaded when admitted; the same evaluation may have
+				// chosen it for unloading since (it is not in flight).
+				if u.phase != Loaded && u.phase != Unloading {
+					s.t.Fatalf("%s: light admission to %s in phase %s", s.now.Sub(t0), d.Unit, u.phase)
+				}
+				s.light[d.ID] = true
+				continue
+			}
 			s.running[d.ID] = true
 			s.used[d.Unit] = specs[d.Unit].peak // the job allocates its peak
 		case DecideReject:
@@ -103,13 +134,17 @@ func (s *sim) eval() {
 			s.starting[d.Unit] = true
 			s.starts = append(s.starts, d.Unit)
 		case DecideUnload:
-			if busy[d.Unit] {
+			if active[d.Unit] {
 				s.t.Fatalf("%s: unloaded busy unit %s", s.now.Sub(t0), d.Unit)
+			}
+			if grace[d.Unit] && (d.Reason != "evict" || !interactiveFor[d.For]) && !endedGrace[d.Unit] {
+				s.t.Fatalf("%s: unloaded %s in grace (reason %s, for %q, not an interactive request)", s.now.Sub(t0), d.Unit, d.Reason, d.For)
 			}
 			s.unloads = append(s.unloads, d.Unit)
 			s.pendingU[d.Unit] = true
 		}
 	}
+
 	for n, u := range s.c.units {
 		if u.phase == Unloading && u.inFlight > 0 {
 			s.t.Fatalf("%s: unit %s unloading with %d in flight", s.now.Sub(t0), n, u.inFlight)
@@ -120,9 +155,32 @@ func (s *sim) eval() {
 	}
 }
 
+// fullAdmits counts the requests for unit admitted so far that are not light.
+func fullAdmits(s *sim, unit string) int {
+	n := 0
+	for _, id := range s.admitted {
+		if s.units[id] == unit && !s.light[id] {
+			n++
+		}
+	}
+	return n
+}
+
 func (s *sim) req(unit string, prio config.Priority) uint64 {
 	s.t.Helper()
-	id, rej := s.c.Enqueue(s.now, s.snap(), Request{Service: unit, Priority: prio})
+	return s.request(Request{Service: unit, Priority: prio})
+}
+
+// lightReq sends a light (passthrough) request, such as a status poll.
+func (s *sim) lightReq(unit string) uint64 {
+	s.t.Helper()
+	return s.request(Request{Service: unit, Priority: config.Batch, Light: true})
+}
+
+func (s *sim) request(r Request) uint64 {
+	s.t.Helper()
+	unit := r.Service
+	id, rej := s.c.Enqueue(s.now, s.snap(), r)
 	if rej != nil {
 		s.t.Fatalf("enqueue %s: %v", unit, rej)
 	}
@@ -238,6 +296,7 @@ func TestAdmissionTable(t *testing.T) {
 		pin         string
 		loaded      []loaded // in LRU order, oldest first
 		graceLeft   bool     // the last loaded unit is still in grace
+		batch       bool     // the request is batch (default interactive)
 		request     string
 		wantAdmit   bool
 		wantUnloads []string
@@ -255,7 +314,13 @@ func TestAdmissionTable(t *testing.T) {
 			request: "wan"},
 		{name: "pinned unit is not evicted", pin: "kokoro", loaded: []loaded{{"kokoro", false}, {"whisper", false}},
 			request: "wan"},
-		{name: "unit in grace is not evicted", loaded: []loaded{{"kokoro", false}, {"whisper", false}}, graceLeft: true,
+		{name: "unit in grace is not evicted for batch", loaded: []loaded{{"kokoro", false}, {"whisper", false}}, graceLeft: true,
+			batch: true, request: "wan"},
+		{name: "interactive evicts a unit in grace, idle units first", loaded: []loaded{{"kokoro", false}, {"whisper", false}}, graceLeft: true,
+			request: "wan", wantUnloads: []string{"kokoro", "whisper"}},
+		{name: "interactive evicts idle units before one in grace", loaded: []loaded{{"whisper", false}, {"a1111", false}, {"kokoro", false}}, graceLeft: true,
+			request: "ace", wantUnloads: []string{"whisper"}},
+		{name: "busy unit is not evicted for interactive", loaded: []loaded{{"kokoro", false}, {"whisper", true}}, graceLeft: true,
 			request: "wan"},
 		{name: "idle loaded whisper needs only its growth", loaded: []loaded{{"speaker", true}, {"whisper", false}},
 			request: "whisper", wantAdmit: true},
@@ -279,7 +344,11 @@ func TestAdmissionTable(t *testing.T) {
 				}
 			}
 			s.unloads = nil
-			id := s.req(tc.request, config.Interactive)
+			prio := config.Interactive
+			if tc.batch {
+				prio = config.Batch
+			}
+			id := s.req(tc.request, prio)
 			s.c.StartDone(s.now, tc.request, nil) // count a start as admission
 			for _, d := range s.c.Evaluate(s.now, s.snap()) {
 				if d.Kind == DecideAdmit {
@@ -332,16 +401,17 @@ func TestKokoroStreamDoesNotStarveWan(t *testing.T) {
 		s.advance(5 * time.Second)
 		stream = append(stream, s.req("kokoro", config.Interactive))
 		if i == 0 {
-			s.done(k) // the first kokoro job ends; the rest queue behind wan
+			// The first kokoro job ends; the rest queue behind wan. Wan is
+			// interactive, so kokoro's grace does not protect it: wan evicts
+			// it at once (gpusched-26j).
+			s.done(k)
+			if !slices.Equal(s.unloads, []string{"kokoro"}) {
+				t.Fatalf("unloads = %v, want [kokoro]", s.unloads)
+			}
 		}
 	}
 	for _, id := range stream {
 		s.mustAdmitted(id, false)
-	}
-	// 100 s after kokoro's last job its grace is over; wan evicts it and runs.
-	s.advance(time.Minute)
-	if !slices.Equal(s.unloads, []string{"kokoro"}) {
-		t.Fatalf("unloads = %v, want [kokoro]", s.unloads)
 	}
 	s.settle()
 	s.mustAdmitted(wan, true)
@@ -349,7 +419,7 @@ func TestKokoroStreamDoesNotStarveWan(t *testing.T) {
 		s.mustAdmitted(id, false) // wan is busy: kokoro does not fit beside it
 	}
 	s.done(wan)
-	s.advance(time.Minute) // wan's grace ends; kokoro head evicts wan
+	s.advance(time.Minute) // kokoro (interactive) evicted wan as soon as its job ended
 	s.settle()
 	for _, id := range stream {
 		s.mustAdmitted(id, true)
@@ -374,8 +444,9 @@ func TestBackfillNeverDelaysHead(t *testing.T) {
 	s.mustAdmitted(speaker, true)
 	s.mustAdmitted(a1111, false)
 
-	// Whisper finishes; kokoro and speaker keep running. Ace runs as soon as
-	// whisper's grace ends, without waiting for the backfilled jobs.
+	// Whisper finishes; kokoro and speaker keep running. Ace is interactive,
+	// so it evicts whisper in its grace at once (gpusched-26j), without
+	// waiting for the backfilled jobs.
 	s.done(whisper)
 	s.advance(61 * time.Second)
 	s.settle()
@@ -685,8 +756,9 @@ func TestStatus(t *testing.T) {
 }
 
 // TestNothingBusyIsEvicted runs random operation sequences; sim.eval fails the
-// test if a busy or starting unit is ever unloaded or the headroom goes
-// negative.
+// test if a unit with requests in flight, a busy signal or a start in progress
+// is ever unloaded, if a unit in grace is unloaded other than for an
+// interactive request, or if the headroom goes negative.
 func TestNothingBusyIsEvicted(t *testing.T) {
 	names := []string{"a1111", "ace", "kokoro", "speaker", "wan", "whisper"}
 	for seed := int64(1); seed <= 200; seed++ {
@@ -698,7 +770,7 @@ func TestNothingBusyIsEvicted(t *testing.T) {
 				u.Pin = r.Intn(8) == 0
 			}))
 			for step := 0; step < 300; step++ {
-				switch r.Intn(7) {
+				switch r.Intn(8) {
 				case 0, 1:
 					prio := config.Interactive
 					if r.Intn(2) == 0 {
@@ -735,6 +807,19 @@ func TestNothingBusyIsEvicted(t *testing.T) {
 						s.c.SetBusy(s.now, n, !u.extBusy)
 						s.eval()
 					}
+				case 7:
+					// A status poll. To a loaded unit it passes at once and
+					// leaves the unit as it was.
+					n := names[r.Intn(len(names))]
+					u := s.c.units[n]
+					loaded, inFlight, lastEnd, full := u.phase == Loaded, u.inFlight, u.lastEnd, fullAdmits(s, n)
+					id := s.lightReq(n)
+					if loaded && !s.light[id] {
+						t.Fatalf("%s: light request to loaded %s not passed through", s.now.Sub(t0), n)
+					}
+					if loaded && fullAdmits(s, n) == full && (u.inFlight != inFlight || !u.lastEnd.Equal(lastEnd)) {
+						t.Fatalf("%s: light request changed %s", s.now.Sub(t0), n)
+					}
 				}
 			}
 		})
@@ -767,5 +852,160 @@ func TestSetRunningReconciles(t *testing.T) {
 	s.c.SetRunning(s.now, "wan", false) // stopped outside gpusched
 	if p, n := s.c.Phase("wan"), s.c.units["wan"].inFlight; p != Stopped || n != 0 {
 		t.Fatalf("phase %s, in flight %d", p, n)
+	}
+}
+
+// gpusched-ckd: on mlbox a ComfyUI (wan) job ended, then A1111 was admitted
+// beside the idle ComfyUI. ComfyUI's GET /history polls then needed its full
+// peak and queued until A1111 was evicted. A light request to a running unit
+// passes straight through and leaves the unit as it was.
+func TestLightPassesThroughLoadedUnit(t *testing.T) {
+	s := newSim(t, testUnits(nil))
+	wan := s.run("wan")
+	s.done(wan)
+	s.advance(2 * time.Minute) // wan idle, holding 17170
+	a := s.req("a1111", config.Batch)
+	s.settle()
+	s.mustAdmitted(a, true) // a1111 busy beside the idle wan
+	before := *s.c.units["wan"]
+
+	poll := s.lightReq("wan")
+	s.mustAdmitted(poll, true)
+	if !s.light[poll] {
+		t.Fatal("poll admitted as a full request")
+	}
+	u := s.c.units["wan"]
+	if u.inFlight != 0 || s.c.Busy(s.now, "wan") || !u.lastEnd.Equal(before.lastEnd) || !u.lastUsed.Equal(before.lastUsed) {
+		t.Fatalf("light request changed wan: in flight %d, busy %v", u.inFlight, s.c.Busy(s.now, "wan"))
+	}
+	// A full request still needs wan's growth to its peak and waits.
+	job := s.req("wan", config.Batch)
+	s.mustAdmitted(job, false)
+	// Light requests pass a queued full request for the same unit.
+	poll2 := s.lightReq("wan")
+	s.mustAdmitted(poll2, true)
+	if len(s.unloads) != 0 {
+		t.Fatalf("unloads = %v", s.unloads)
+	}
+}
+
+func TestLightToStoppedUnitStarts(t *testing.T) {
+	s := newSim(t, testUnits(nil))
+	id := s.lightReq("kokoro")
+	if !s.starting["kokoro"] {
+		t.Fatal("kokoro not starting for a light request")
+	}
+	s.settle()
+	s.mustAdmitted(id, true)
+	if s.light[id] {
+		t.Fatal("start admitted as light")
+	}
+	if n := s.c.units["kokoro"].inFlight; n != 1 {
+		t.Fatalf("in flight = %d, want 1 (a request that started the unit counts)", n)
+	}
+	s.done(id)
+}
+
+// A light request that arrives while its unit is being unloaded waits for the
+// unload and then starts the unit like any request. If the unload fails, the
+// unit is still running and the request passes through.
+func TestLightDuringUnload(t *testing.T) {
+	t.Run("unload succeeds", func(t *testing.T) {
+		s := newSim(t, testUnits(nil))
+		s.load("whisper")
+		s.advance(2 * time.Minute)
+		if err := s.c.Unload(s.now, "whisper", s.snap()); err != nil {
+			t.Fatal(err)
+		}
+		s.eval()
+		id := s.lightReq("whisper")
+		s.mustAdmitted(id, false)
+		if s.starting["whisper"] {
+			t.Fatal("start decided while unloading")
+		}
+		s.unloaded("whisper", nil)
+		if !s.starting["whisper"] {
+			t.Fatal("whisper not started after the unload")
+		}
+		s.settle()
+		s.mustAdmitted(id, true)
+		if s.light[id] || s.c.units["whisper"].inFlight != 1 {
+			t.Fatalf("light %v, in flight %d: want a full admission", s.light[id], s.c.units["whisper"].inFlight)
+		}
+	})
+	t.Run("unload fails", func(t *testing.T) {
+		s := newSim(t, testUnits(nil))
+		s.load("whisper")
+		s.advance(2 * time.Minute)
+		if err := s.c.Unload(s.now, "whisper", s.snap()); err != nil {
+			t.Fatal(err)
+		}
+		s.eval()
+		id := s.lightReq("whisper")
+		s.mustAdmitted(id, false)
+		s.unloaded("whisper", errors.New("timeout"))
+		s.mustAdmitted(id, true)
+		if !s.light[id] || s.c.units["whisper"].inFlight != 0 {
+			t.Fatalf("light %v, in flight %d: want a light admission", s.light[id], s.c.units["whisper"].inFlight)
+		}
+	})
+}
+
+// A light request keeps no unit from idle stop and does not extend grace.
+func TestLightDoesNotKeepUnitBusy(t *testing.T) {
+	s := newSim(t, testUnits(nil))
+	s.load("kokoro") // grace 60 s from now
+	for i := 0; i < 30; i++ {
+		s.advance(time.Minute)
+		s.lightReq("kokoro")
+		if i == 0 && s.c.Busy(s.now, "kokoro") {
+			t.Fatal("kokoro busy after its grace, with light requests only")
+		}
+	}
+	if !slices.Equal(s.unloads, []string{"kokoro"}) {
+		t.Fatalf("unloads = %v, want the idle stop of kokoro", s.unloads)
+	}
+}
+
+// gpusched-26j: after an Ollama chat, an interactive request waited for the
+// model's busy.grace to run out. An interactive request ends the grace of a
+// unit with nothing in flight, so the unit reserves what it holds and the
+// request fits beside it without an eviction; a batch request still waits.
+func TestInteractiveEndsGrace(t *testing.T) {
+	units := testUnits(nil)
+	units = append(units, UnitConfig{Name: "qwen", VRAMMiB: 16000, QueueTimeout: time.Minute, Grace: time.Minute})
+	specs["qwen"] = spec{16000, 14400}
+	t.Cleanup(func() { delete(specs, "qwen") })
+
+	for _, prio := range []config.Priority{config.Interactive, config.Batch} {
+		t.Run(string(prio), func(t *testing.T) {
+			s := newSim(t, units)
+			s.load("whisper") // 4212 held
+			s.advance(2 * time.Minute)
+			id := s.req("whisper", prio) // idle whisper needs 1248 more: fits
+			s.mustAdmitted(id, true)
+			s.done(id) // whisper in grace: 5460 reserved
+			s.advance(5 * time.Second)
+			s.done(s.run("qwen")) // qwen in grace: 16000 reserved, 14400 held
+			s.advance(5 * time.Second)
+			// Headroom 23460 - 5460 - 16000 = 2000 < speaker's 2564. Ending
+			// whisper's grace (least recently used) frees 1248: enough.
+			k := s.req("speaker", prio)
+			if prio == config.Batch {
+				s.mustAdmitted(k, false)
+				if len(s.unloads) != 0 {
+					t.Fatalf("batch evicted: %v", s.unloads)
+				}
+				return
+			}
+			s.settle()
+			s.mustAdmitted(k, true)
+			if len(s.unloads) != 0 {
+				t.Fatalf("unloads = %v, want none: ending grace is enough", s.unloads)
+			}
+			if s.c.Busy(s.now, "whisper") || !s.c.Busy(s.now, "qwen") {
+				t.Fatalf("busy: whisper %v qwen %v, want only whisper's grace ended", s.c.Busy(s.now, "whisper"), s.c.Busy(s.now, "qwen"))
+			}
+		})
 	}
 }

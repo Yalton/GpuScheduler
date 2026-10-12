@@ -76,6 +76,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if strings.EqualFold(r.Header.Get(HeaderPriority), string(config.Batch)) {
 		req.Priority = config.Batch
 	}
+	if !req.Upgrade {
+		req.Light = h.light(r)
+	}
 	if h.models != nil && !req.Upgrade {
 		req.Model = h.models.Model(r)
 	}
@@ -107,6 +110,17 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set(HeaderWaitMs, strconv.FormatInt(t.Waited.Milliseconds(), 10))
 	h.rp.ServeHTTP(w, r)
+}
+
+// light reports whether r matches the service's passthrough list: a request
+// that starts no GPU work.
+func (h *Handler) light(r *http.Request) bool {
+	for _, m := range h.svc.Passthrough {
+		if m.Match(r.Method, r.URL.Path) {
+			return true
+		}
+	}
+	return false
 }
 
 func isUpgrade(r *http.Request) bool {

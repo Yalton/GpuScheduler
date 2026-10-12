@@ -363,3 +363,45 @@ services:
 		t.Fatalf("units = %+v", us)
 	}
 }
+
+// gpusched-ckd: a light request to a running unit returns at once, even while
+// a full request for the same unit waits, and leaves the unit idle.
+func TestBrokerLightPassesThrough(t *testing.T) {
+	e := newBrokerEnv(t, nil)
+	ctx := context.Background()
+	w := wait(t, e.admitAsync(ctx, "wan", config.Batch))
+	if w.err != nil {
+		t.Fatal(w.err)
+	}
+	e.view.set("wan", 17170)
+	w.t.Release()
+	e.clock.Advance(2 * time.Minute) // wan idle
+	a := wait(t, e.admitAsync(ctx, "a1111", config.Batch))
+	if a.err != nil {
+		t.Fatal(a.err)
+	}
+	e.view.set("a1111", 2874)
+	job := e.admitAsync(ctx, "wan", config.Batch)
+	eventually(t, "wan job queued", func() bool { return e.queueLen() == 1 })
+
+	tk, err := e.b.Admit(ctx, Request{Service: "wan", Priority: config.Batch, Light: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tk.Release()
+	tk.Release()
+	if st := e.state("wan"); st != "idle" {
+		t.Fatalf("wan state = %s, want idle", st)
+	}
+	for _, s := range e.b.Status().Services {
+		if s.Name == "wan" && s.InFlight != 0 {
+			t.Fatalf("wan in flight = %d", s.InFlight)
+		}
+	}
+	notYet(t, job)
+	a.t.Release()
+	e.clock.Advance(61 * time.Second) // a1111 grace ends: evicted, wan job fits
+	if r := wait(t, job); r.err != nil {
+		t.Fatal(r.err)
+	}
+}

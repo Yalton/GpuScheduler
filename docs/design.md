@@ -169,8 +169,34 @@ VRAM becomes reclaimable.
   its web UI.
 - `busy.grace` (default 60 s): the service still counts as busy for this long
   after its last request. This keeps a web UI user from losing their loaded
-  model between two clicks. Open WebSocket connections do not count as busy,
-  or a browser tab left open would pin the service forever.
+  model between two clicks. Grace protects a service only from batch
+  requests and from idle stop; an interactive request may end it (section 5).
+  Keep it short for synchronous APIs (mlbox uses 10 s) and longer for web
+  UIs. Open WebSocket connections do not count as busy, or a browser tab left
+  open would pin the service forever.
+
+**Passthrough (light requests).** Status polls and page loads start no GPU
+work, but without help each one would need the service's full peak
+reservation (gpusched-ckd: ComfyUI's `GET /history` polls queued behind
+A1111 for about 65 s). `passthrough` lists matchers on method and/or path
+prefix:
+
+```yaml
+passthrough: [{ method: GET }, { path: /history }, { method: POST, path: /api/show }]
+```
+
+A matcher with both fields needs both to match; the path is a plain prefix.
+Left out, the list is `[{method: GET}, {method: HEAD}]` for a service with a
+`busy.probe` (its jobs are submitted by POST, and the probe tracks them) and
+empty otherwise, since any request to a synchronous API may be GPU work. An
+explicit `[]` turns it off. A matching request to a running service is
+admitted at once with no reservation and is not counted in flight: it does
+not make the service busy, restart its grace or postpone its idle stop. If
+the service is stopped, starting or being unloaded, the request goes through
+normal admission, because it has to start the service (after the unload in
+progress). Since a light request is not in flight, the service can be
+unloaded while one is being answered; that request then fails, as an open
+WebSocket does.
 
 **VRAM attribution.** gpusched maps each NVML process to a service through its
 cgroup (`docker-<id>.scope`, container ID to name) for docker and compose, the
@@ -185,8 +211,8 @@ Definitions, per GPU:
 
 - `used(s)`: VRAM that service `s` holds now (from NVML).
 - `peak(s)`: the expected peak: max(learned peak, `vram_mib`).
-- `reserved(s)`: for a busy service, `max(peak(s), used(s))`; for an idle one,
-  `used(s)`.
+- `reserved(s)`: for a busy service (requests in flight, the busy probe, or
+  within `busy.grace`), `max(peak(s), used(s))`; for an idle one, `used(s)`.
 - `headroom = total − reserve_mib − foreign − Σ reserved(s)`.
 
 A request for service X (or Ollama model X) is admitted when
@@ -194,10 +220,22 @@ A request for service X (or Ollama model X) is admitted when
 free value alone stops two jobs from both being admitted during the few
 seconds before either has allocated its memory.
 
+Light requests (passthrough, section 4) to a running service skip all of
+this: no reservation, no queue.
+
 If X does not fit:
 
-1. Candidates for eviction: loaded services that are not busy, not past their
+1. Candidates for eviction: loaded services that are not busy, not in their
    `busy.grace`, not pinned, and not X itself, in least-recently-used order.
+   For an interactive request (including aged batch), grace does not protect
+   (gpusched-26j): a service that is only in grace (no request in flight, no
+   busy signal from its probe) first has its grace ended, least recently used
+   first, so it reserves `used` instead of `peak`. If that is enough, X is
+   admitted beside it with no unload. Otherwise such services become
+   eviction candidates after the ones past their grace. Grace is ended only
+   when ending it and evicting every candidate together would make X fit. A
+   service with a request in flight or a busy probe is never evicted, and a
+   batch request never ends or ignores grace.
 2. If unloading all candidates would make X fit, unload them in LRU order
    until it fits. Each unload runs the service's `unload` actions in order.
    gpusched waits until NVML confirms the VRAM is released (timeout 30 s),

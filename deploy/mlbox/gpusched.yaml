@@ -23,7 +23,20 @@ defaults:
   queue_timeout: 120s
   idle_stop_after: 30m      # same as Sablier's session length before the switch
   start_timeout: 180s
-  busy_grace: 60s
+  busy_grace: 60s           # kept for the web UIs (a1111, comfyui) and acestep
+
+# busy.grace (gpusched-26j): the synchronous APIs (whisper, kokoro, speaker,
+# ollama) use 10s. Their requests are short and a job is in flight for as long
+# as it runs, so a long grace only made the next interactive request wait. An
+# interactive request may also end another unit's grace or evict it if it has
+# nothing in flight (docs/design.md section 5). The web UIs keep 60s so a user
+# does not lose the loaded model between two clicks; acestep keeps 60s because
+# its busy probe can miss a job while the models load (gpusched-j5m).
+#
+# passthrough (gpusched-ckd): services with a busy.probe default to GET and HEAD
+# passing straight through while running (status polls, page loads, /view);
+# their jobs are submitted by POST. ACE-Step's /query_result is a POST, so its
+# polls still count as in flight and keep a job's unit busy.
 
 services:
   # --- interactive: SlopSuite polls about 40 s, so give up after 35 s ---
@@ -36,6 +49,7 @@ services:
     vram_mib: 5600            # 5460 on a 129 s clip (batch 8)
     priority: interactive
     queue_timeout: 35s
+    busy: { grace: 10s }
     unload: [stop]
 
   kokoro:
@@ -46,6 +60,7 @@ services:
     vram_mib: 1300            # 1258
     priority: interactive
     queue_timeout: 35s
+    busy: { grace: 10s }
     unload: [stop]
 
   speaker:
@@ -56,6 +71,7 @@ services:
     vram_mib: 2600            # 2564 after the first diarize
     priority: interactive
     queue_timeout: 35s
+    busy: { grace: 10s }
     unload: [stop]
 
   ollama:
@@ -66,6 +82,9 @@ services:
     lifecycle: { driver: none }
     priority: interactive
     queue_timeout: 120s
+    busy: { grace: 10s }      # applies to every model unit too
+    # /api/tags, /api/ps, /api/version: no model is loaded by a GET.
+    passthrough: [{ method: GET }, { method: HEAD }]
     models:
       key: json:.model
       unload: { http: { method: POST, path: /api/generate, body: '{"model":"{{.Model}}","keep_alive":0}' } }
@@ -89,6 +108,8 @@ services:
     busy:
       # Also catches jobs started from the web UI.
       probe: { path: /sdapi/v1/progress, expr: '.state.job_count > 0' }
+      grace: 60s
+    # passthrough: default GET and HEAD (page loads, /sdapi/v1/progress).
     unload: [stop]
 
   comfyui:
@@ -101,6 +122,8 @@ services:
     busy:
       # Jobs run after POST /prompt returns.
       probe: { path: /queue, expr: '(.queue_running + .queue_pending) | length > 0' }
+      grace: 60s
+    # passthrough: default GET and HEAD (/history, /queue, /view, /system_stats).
     unload:
       # Drops it to about 526 MiB (the CUDA context) without a restart.
       - { http: { method: POST, path: /free, body: '{"unload_models":true,"free_memory":true}' } }
@@ -118,4 +141,6 @@ services:
       # Jobs are submitted with POST /release_task and polled with
       # /query_result. /v1/stats counts the job store (no API key set on mlbox).
       probe: { path: /v1/stats, expr: '(.data.jobs.running + .data.jobs.queued + .data.queue_size) > 0' }
+      grace: 60s              # the probe can miss a job during model load (gpusched-j5m)
+    # passthrough: default GET and HEAD. Submit and /query_result are POSTs.
     unload: [stop]

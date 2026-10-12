@@ -87,7 +87,8 @@ One YAML file, default `/etc/gpusched.yaml`. Unknown keys are errors. Durations 
 | `idle_stop_after` | `defaults.idle_stop_after` | Per-service idle stop |
 | `start_timeout` | `defaults.start_timeout` | Per-service start wait |
 | `busy.probe` | none | Probe for jobs that outlive the HTTP call; see below |
-| `busy.grace` | `defaults.busy_grace` | Per-service grace after the last request |
+| `busy.grace` | `defaults.busy_grace` | Per-service grace after the last request. Protects against batch requests and idle stop only; an interactive request may end it |
+| `passthrough` | `[{method: GET}, {method: HEAD}]` with a `busy.probe`, else none | Requests that start no GPU work (status polls, page loads): a list of `{method, path}` matchers, path is a prefix, both must match when both are set. A match to a running service is proxied at once with no reservation and does not make it busy. `[]` turns it off |
 | `unload` | none | Ordered unload actions: `{http: {method, path, body}}` or `stop`. `method` defaults to `POST`; `GET`, `POST`, `PUT`, `DELETE`, `PATCH` are allowed. `stop` is not allowed with driver `none` |
 | `models` | none | Per-model units for Ollama-style servers; see below |
 
@@ -120,6 +121,8 @@ busy:
 busy:
   probe: { path: /sdapi/v1/progress, expr: '.state.job_count > 0 or .progress > 0' }
 ```
+
+With a `busy.probe`, GET and HEAD requests pass straight through while the service runs (`passthrough`), so a client polling ComfyUI's `/history` or loading a web UI page does not wait for VRAM. For a synchronous API, where any request may be GPU work, list the light ones yourself, for example `passthrough: [{ method: GET }]` for Ollama (`/api/tags`, `/api/ps`).
 
 Check an expression against the live service first: `curl -s host:port/queue | jq '(.queue_running + .queue_pending) | length > 0'`.
 
@@ -173,11 +176,11 @@ All on `admin.listen`.
 
 Every proxied response carries `X-GPU-Wait-Ms`, the time spent waiting for admission. A client can send `X-GPU-Priority: batch` to lower its own request.
 
-Metrics: `gpusched_admissions_total`, `gpusched_rejections_total`, `gpusched_queue_wait_seconds`, `gpusched_evictions_total` (by reason: evict, idle, manual), `gpusched_unload_failures_total`, `gpusched_cold_starts_total`, `gpusched_start_failures_total`, `gpusched_queue_length`, `gpusched_vram_used_mib`, `gpusched_vram_peak_mib`, `gpusched_vram_reserved_mib`, `gpusched_unit_state` and `gpusched_gpu_mib` (kinds: total, used, foreign, reserve, headroom).
+Metrics: `gpusched_admissions_total`, `gpusched_passthrough_total` (light requests, not counted in admissions), `gpusched_rejections_total`, `gpusched_queue_wait_seconds`, `gpusched_evictions_total` (by reason: evict, idle, manual), `gpusched_unload_failures_total`, `gpusched_cold_starts_total`, `gpusched_start_failures_total`, `gpusched_queue_length`, `gpusched_vram_used_mib`, `gpusched_vram_peak_mib`, `gpusched_vram_reserved_mib`, `gpusched_unit_state` and `gpusched_gpu_mib` (kinds: total, used, foreign, reserve, headroom).
 
 ## How admission and eviction work
 
-A request is admitted when the service's expected peak minus what it already holds fits in the headroom: total VRAM, minus `reserve_mib`, minus VRAM held by processes gpusched does not manage ("foreign"), minus what every other service has reserved. A busy service reserves its peak; an idle one reserves what it holds. If the request does not fit, gpusched unloads idle services (not busy, not in grace, not pinned) in least-recently-used order until it does, waiting for NVML to confirm each release. If even that is not enough, the request waits in a queue, interactive before batch and first in first out within a class, with a limited backfill rule. After `queue_timeout` it gets a 503. A request that could never fit gets a 507 at once. Sections 5 and 6 of [docs/design.md](docs/design.md) have the details, including footprint learning.
+A request is admitted when the service's expected peak minus what it already holds fits in the headroom: total VRAM, minus `reserve_mib`, minus VRAM held by processes gpusched does not manage ("foreign"), minus what every other service has reserved. A busy service reserves its peak; an idle one reserves what it holds. Requests that match `passthrough` go straight to a running service. If the request does not fit, gpusched unloads idle services (not busy, not in grace, not pinned) in least-recently-used order until it does, waiting for NVML to confirm each release. For an interactive request, grace does not protect a service that has nothing in flight: its grace is ended (it then reserves only what it holds) and, if that is not enough, it may be unloaded too. If even that is not enough, the request waits in a queue, interactive before batch and first in first out within a class, with a limited backfill rule. After `queue_timeout` it gets a 503. A request that could never fit gets a 507 at once. Sections 5 and 6 of [docs/design.md](docs/design.md) have the details, including footprint learning.
 
 ## Known limitations
 

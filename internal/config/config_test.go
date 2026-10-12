@@ -102,6 +102,10 @@ services:
 		{"models key", "services:\n  a: {listen: ':1', upstream: 'http://a:1', lifecycle: {driver: none}, models: {key: model, unload: {http: {path: /x}}}}\n", "want json:<path>"},
 		{"models unload stop", "services:\n  a: {listen: ':1', upstream: 'http://a:1', lifecycle: {driver: none}, models: {key: json:.model, unload: stop}}\n", "http action is required"},
 		{"negative vram", svc + "    vram_mib: -1\n", "must not be negative"},
+		{"empty passthrough matcher", svc + "    passthrough: [{}]\n", "passthrough[0]: needs method, path or both"},
+		{"passthrough path", svc + "    passthrough: [{path: history}]\n", "passthrough[0].path: must start with /"},
+		{"passthrough method", svc + "    passthrough: [{method: FETCH}]\n", `passthrough[0].method "FETCH"`},
+		{"passthrough unknown key", svc + "    passthrough: [{prefix: /x}]\n", "field prefix not found"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -130,5 +134,68 @@ services:
 	}
 	if m := c.Services["a"].Unload[0].HTTP.Method; m != "POST" {
 		t.Errorf("method = %q, want POST", m)
+	}
+}
+
+func TestPassthrough(t *testing.T) {
+	c, err := Parse([]byte(`
+services:
+  probe_default:
+    listen: ":1"
+    upstream: "http://a:1"
+    lifecycle: { driver: none }
+    busy: { probe: { path: /queue, expr: .busy } }
+  probe_off:
+    listen: ":2"
+    upstream: "http://a:1"
+    lifecycle: { driver: none }
+    busy: { probe: { path: /queue, expr: .busy } }
+    passthrough: []
+  sync_default:
+    listen: ":3"
+    upstream: "http://a:1"
+    lifecycle: { driver: none }
+  explicit:
+    listen: ":4"
+    upstream: "http://a:1"
+    lifecycle: { driver: none }
+    passthrough: [{method: get}, {path: /history}, {method: POST, path: /api/show}]
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	match := func(svc, method, path string) bool {
+		for _, m := range c.Services[svc].Passthrough {
+			if m.Match(method, path) {
+				return true
+			}
+		}
+		return false
+	}
+	tests := []struct {
+		svc, method, path string
+		want              bool
+	}{
+		{"probe_default", "GET", "/history/abc", true},
+		{"probe_default", "HEAD", "/", true},
+		{"probe_default", "POST", "/prompt", false},
+		{"probe_off", "GET", "/history", false},
+		{"sync_default", "GET", "/v1/models", false},
+		{"explicit", "GET", "/anything", true},
+		{"explicit", "PUT", "/history/1", true},
+		{"explicit", "POST", "/api/show", true},
+		{"explicit", "POST", "/api/generate", false},
+		{"explicit", "HEAD", "/", false},
+	}
+	for _, tt := range tests {
+		if got := match(tt.svc, tt.method, tt.path); got != tt.want {
+			t.Errorf("%s %s %s: passthrough = %v, want %v", tt.svc, tt.method, tt.path, got, tt.want)
+		}
+	}
+	if p := c.Services["probe_off"].Passthrough; p == nil || len(p) != 0 {
+		t.Errorf("explicit empty list = %#v, want empty and not replaced by the default", p)
+	}
+	if p := c.Services["explicit"].Passthrough[0].Method; p != "GET" {
+		t.Errorf("method = %q, want upper-cased GET", p)
 	}
 }

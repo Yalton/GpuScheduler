@@ -18,6 +18,7 @@ import (
 type metrics struct {
 	reg           *prometheus.Registry
 	admissions    *prometheus.CounterVec
+	passthrough   *prometheus.CounterVec
 	rejections    *prometheus.CounterVec
 	wait          *prometheus.HistogramVec
 	unloads       *prometheus.CounterVec
@@ -31,6 +32,9 @@ func newMetrics(status func() sched.Status) *metrics {
 		reg: prometheus.NewRegistry(),
 		admissions: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "gpusched_admissions_total", Help: "Requests admitted to their upstream.",
+		}, []string{"service"}),
+		passthrough: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "gpusched_passthrough_total", Help: "Light requests (passthrough) sent to a running unit without a reservation; not in gpusched_admissions_total.",
 		}, []string{"service"}),
 		rejections: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "gpusched_rejections_total", Help: "Requests answered by gpusched with an error (503 queue timeout, 507 never fits, 502 start failure, 404).",
@@ -52,7 +56,7 @@ func newMetrics(status func() sched.Status) *metrics {
 			Name: "gpusched_start_failures_total", Help: "Starts that failed or never became ready.",
 		}, []string{"service"}),
 	}
-	m.reg.MustRegister(m.admissions, m.rejections, m.wait, m.unloads, m.unloadFails, m.coldStarts, m.startFailures,
+	m.reg.MustRegister(m.admissions, m.passthrough, m.rejections, m.wait, m.unloads, m.unloadFails, m.coldStarts, m.startFailures,
 		&statusCollector{status: status},
 		collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 	return m
@@ -67,6 +71,10 @@ func (m *metrics) handler() http.Handler {
 func (m *metrics) decision(d sched.Decision) {
 	switch d.Kind {
 	case sched.DecideAdmit:
+		if d.Light {
+			m.passthrough.WithLabelValues(d.Unit).Inc()
+			return
+		}
 		m.admissions.WithLabelValues(d.Unit).Inc()
 		m.wait.WithLabelValues(d.Unit).Observe(d.Waited.Seconds())
 	case sched.DecideReject:

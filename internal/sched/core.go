@@ -146,10 +146,14 @@ const (
 	DecideStart
 	// DecideUnload: unload the unit, then call Core.UnloadDone.
 	DecideUnload
+	// DecideEndGrace: for information only. The unit's busy.grace was ended
+	// to make room for an interactive request (For); it now reserves only
+	// what it holds (gpusched-26j).
+	DecideEndGrace
 )
 
 func (k DecisionKind) String() string {
-	return [...]string{"admit", "reject", "start", "unload"}[k]
+	return [...]string{"admit", "reject", "start", "unload", "end_grace"}[k]
 }
 
 // Decision is one output of the core.
@@ -160,6 +164,9 @@ type Decision struct {
 	Rejection *Rejection // for reject
 	Waited    time.Duration
 	Reason    string // for unload: "evict", "idle" or "manual"
+	// Light marks an admission of a light request to a running unit: no
+	// reservation, not in flight, nothing to release.
+	Light bool
 
 	// The VRAM numbers behind the decision, for logs (0 when not known, e.g.
 	// an admission after a start). For admit and start: NeedMiB is what the
@@ -193,6 +200,7 @@ type queued struct {
 	model   string
 	prio    config.Priority
 	upgrade bool
+	light   bool
 	arrived time.Time
 	expires time.Time
 }
@@ -255,10 +263,16 @@ func (c *Core) peak(u *unitState, s VRAMSnapshot) int {
 }
 
 func (u *unitState) busy(now time.Time) bool {
+	return u.active() || ((u.phase == Loaded || u.phase == Starting) && now.Before(u.lastEnd.Add(u.cfg.Grace)))
+}
+
+// active: a job is running, by gpusched's count (requests in flight) or by
+// the busy probe. Unlike busy, it ignores busy.grace.
+func (u *unitState) active() bool {
 	if u.phase != Loaded && u.phase != Starting {
 		return false
 	}
-	return u.inFlight > 0 || u.extBusy || now.Before(u.lastEnd.Add(u.cfg.Grace))
+	return u.inFlight > 0 || u.extBusy
 }
 
 // reserved: max(peak, used) for a busy or starting unit, used otherwise.
@@ -288,8 +302,16 @@ func (c *Core) need(u *unitState, q *queued, now time.Time, s VRAMSnapshot) int 
 	return max(0, c.peak(u, s)-used(u, s))
 }
 
-func (c *Core) evictable(u *unitState, now time.Time) bool {
-	return u.phase == Loaded && !u.busy(now) && !u.cfg.Pin && !now.Before(u.skipUntil)
+// evictable reports whether u may be unloaded to make room for a request of
+// class prio. busy.grace protects a unit only from batch requests (and from
+// idle stop): an interactive request may evict a unit that is in grace but has
+// nothing in flight and no busy signal (gpusched-26j). A unit that is active
+// is never evicted.
+func (c *Core) evictable(u *unitState, now time.Time, prio config.Priority) bool {
+	if u.phase != Loaded || u.cfg.Pin || now.Before(u.skipUntil) || u.active() {
+		return false
+	}
+	return prio == config.Interactive || !u.busy(now)
 }
 
 func (q *queued) class(now time.Time) config.Priority {
@@ -325,7 +347,7 @@ func (c *Core) Enqueue(now time.Time, s VRAMSnapshot, req Request) (uint64, *Rej
 	c.nextID++
 	c.queue = append(c.queue, &queued{
 		id: c.nextID, unit: unit, service: req.Service, model: req.Model, prio: prio, upgrade: req.Upgrade,
-		arrived: now, expires: now.Add(u.cfg.QueueTimeout),
+		light: req.Light && !req.Upgrade, arrived: now, expires: now.Add(u.cfg.QueueTimeout),
 	})
 	return c.nextID, nil
 }
@@ -513,8 +535,22 @@ func (c *Core) Evaluate(now time.Time, s VRAMSnapshot) []Decision {
 		}
 	}
 
-	// Queue timeouts.
+	// Light requests to a running unit pass straight through: no reservation,
+	// not in flight. One for a unit that is stopped, starting or unloading
+	// stays in the queue and is admitted like any other request (it has to
+	// start the unit, after the unload if one is in progress).
 	kept := c.queue[:0]
+	for _, q := range c.queue {
+		if q.light && c.units[q.unit].phase == Loaded {
+			c.out = append(c.out, Decision{Kind: DecideAdmit, ID: q.id, Unit: q.unit, Waited: now.Sub(q.arrived), Light: true})
+			continue
+		}
+		kept = append(kept, q)
+	}
+	c.queue = kept
+
+	// Queue timeouts.
+	kept = c.queue[:0]
 	for _, q := range c.queue {
 		if !now.Before(q.expires) {
 			u := c.units[q.unit]
@@ -616,6 +652,13 @@ func (c *Core) admit(q *queued, u *unitState, now time.Time, need, room int) {
 
 // tryHead admits the head if it fits, or starts the evictions that make it
 // fit. It returns true if the request was admitted.
+//
+// busy.grace protects a unit only against batch requests (gpusched-26j). For
+// an interactive head, a unit that is only in grace (nothing in flight, no
+// busy signal) counts as idle: its grace is ended, least recently used first,
+// so it reserves what it holds rather than its peak, and if that is not
+// enough it may be evicted like any idle unit. Grace is ended only when that,
+// together with every possible eviction, makes the head fit.
 func (c *Core) tryHead(q *queued, u *unitState, now time.Time, s VRAMSnapshot) bool {
 	if u.phase == Unloading {
 		return false
@@ -626,31 +669,72 @@ func (c *Core) tryHead(q *queued, u *unitState, now time.Time, s VRAMSnapshot) b
 		return true
 	}
 	// Memory already on its way back from unloads in progress.
+	pending := 0
 	for _, n := range c.order {
 		if o := c.units[n]; o.phase == Unloading {
-			room += used(o, s)
+			pending += used(o, s)
 		}
 	}
-	if need <= room {
+	if need <= room+pending {
 		return false // wait for those unloads
 	}
-	var cands []*unitState
+	prio := q.class(now)
+	inGrace := map[*unitState]bool{}
+	var grace, cands []*unitState
+	graceGain, evictGain := 0, 0
 	for _, n := range c.order {
-		if o := c.units[n]; o != u && c.evictable(o, now) {
+		o := c.units[n]
+		if o == u {
+			continue
+		}
+		if prio == config.Interactive && o.phase == Loaded && !o.active() && o.busy(now) {
+			inGrace[o] = true
+			grace = append(grace, o)
+			graceGain += c.reserved(o, now, s) - used(o, s)
+		}
+		if c.evictable(o, now, prio) {
 			cands = append(cands, o)
+			evictGain += used(o, s)
 		}
 	}
-	sort.SliceStable(cands, func(i, j int) bool { return cands[i].lastUsed.Before(cands[j].lastUsed) })
+	if need > room+pending+graceGain+evictGain {
+		return false // even ending every grace and evicting everything is not enough: wait
+	}
+	lru := func(us []*unitState) {
+		sort.SliceStable(us, func(i, j int) bool { return us[i].lastUsed.Before(us[j].lastUsed) })
+	}
+	lru(grace)
+	for _, o := range grace {
+		if need <= room+pending {
+			break
+		}
+		if c.reserved(o, now, s) <= used(o, s) {
+			continue // ending its grace frees nothing; it may still be evicted
+		}
+		c.out = append(c.out, Decision{Kind: DecideEndGrace, Unit: o.cfg.Name, For: u.cfg.Name,
+			NeedMiB: need, HeadroomMiB: room, UsedMiB: used(o, s)})
+		room += c.reserved(o, now, s) - used(o, s)
+		o.lastEnd = time.Time{} // grace over: reserves used(o) from now on
+	}
+	if need <= room {
+		c.admit(q, u, now, need, room)
+		return true
+	}
+	if need <= room+pending {
+		return false // wait for those unloads
+	}
+	// Units past their grace go before units whose grace was just ended,
+	// each least recently used first.
+	lru(cands)
+	sort.SliceStable(cands, func(i, j int) bool { return !inGrace[cands[i]] && inGrace[cands[j]] })
 	gain, pick := 0, 0
-	for pick < len(cands) && need > room+gain {
+	for pick < len(cands) && need > room+pending+gain {
 		gain += used(cands[pick], s)
 		pick++
 	}
-	if need > room+gain {
-		return false // evicting everything would not be enough: wait
-	}
 	for _, o := range cands[:pick] {
 		o.phase = Unloading
+		o.lastEnd = time.Time{} // a failed unload leaves it idle, not back in grace
 		c.out = append(c.out, Decision{Kind: DecideUnload, Unit: o.cfg.Name, Reason: "evict",
 			For: u.cfg.Name, NeedMiB: need, HeadroomMiB: room, UsedMiB: used(o, s)})
 	}

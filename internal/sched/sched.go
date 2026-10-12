@@ -20,6 +20,12 @@ type Request struct {
 	// Upgrade is true for WebSocket and other upgraded connections. They need
 	// the service running but do not count as busy (design section 4).
 	Upgrade bool
+	// Light is true for a request that starts no GPU work (a passthrough
+	// match: status polls, page loads). If its unit is running it is admitted
+	// at once with no reservation and does not count as in flight, so it
+	// neither makes the unit busy nor restarts its grace. Otherwise it is
+	// admitted like any other request, since it has to start the unit.
+	Light bool
 }
 
 // Ticket is an admission. The caller must call Release once the request has

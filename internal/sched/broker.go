@@ -272,7 +272,11 @@ func (b *Broker) evaluateLocked() {
 		case DecideAdmit:
 			if w := b.waiters[d.ID]; w != nil {
 				delete(b.waiters, d.ID)
-				w.ch <- result{ticket: b.ticket(d.Unit, w.upgrade, d.Waited)}
+				t := Ticket{Waited: d.Waited, Release: func() {}} // light: nothing to release
+				if !d.Light {
+					t = b.ticket(d.Unit, w.upgrade, d.Waited)
+				}
+				w.ch <- result{ticket: t}
 			}
 		case DecideReject:
 			if w := b.waiters[d.ID]; w != nil {
@@ -283,12 +287,17 @@ func (b *Broker) evaluateLocked() {
 		case DecideStart:
 			b.opt.Log.Info("start", "unit", d.Unit, "need_mib", d.NeedMiB, "headroom_mib", d.HeadroomMiB)
 			b.spawn(func() { b.runStart(d.Unit) })
+		case DecideEndGrace:
+			b.opt.Log.Info("grace ended", "unit", d.Unit, "for", d.For, "used_mib", d.UsedMiB,
+				"need_mib", d.NeedMiB, "headroom_mib", d.HeadroomMiB)
 		case DecideUnload:
 			b.opt.Log.Info("unload", "unit", d.Unit, "reason", d.Reason, "used_mib", d.UsedMiB,
 				"for", d.For, "need_mib", d.NeedMiB, "headroom_mib", d.HeadroomMiB)
 			b.spawn(func() { b.runUnload(d.Unit, d.Reason) })
 		}
-		if d.Kind == DecideAdmit {
+		if d.Kind == DecideAdmit && d.Light {
+			b.opt.Log.Debug("passthrough", "unit", d.Unit)
+		} else if d.Kind == DecideAdmit {
 			b.opt.Log.Info("admit", "unit", d.Unit, "waited_ms", d.Waited.Milliseconds(),
 				"need_mib", d.NeedMiB, "headroom_mib", d.HeadroomMiB)
 		}

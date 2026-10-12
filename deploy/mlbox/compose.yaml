@@ -5,10 +5,11 @@ name: gpusched
 
 services:
   gpusched:
-    # Built in this repo (HEAD fc99e25 plus the rollout fixes of gpusched-72u.9)
-    # and shipped with docker save | docker load.
+    # Built in this repo (560477d plus gpusched-ckd passthrough and
+    # gpusched-26j grace changes) and shipped with docker save | docker load.
+    # The previous image, gpusched:fc99e25-rollout, stays on mlbox for a revert.
     # Set GPUSCHED_IMAGE in .env next to this file to switch versions.
-    image: ${GPUSCHED_IMAGE:-gpusched:fc99e25-rollout}
+    image: ${GPUSCHED_IMAGE:-gpusched:560477d-ckd}
     container_name: gpusched
     restart: unless-stopped
     # NVML reports host PIDs; attribution reads /proc/<pid>/cgroup

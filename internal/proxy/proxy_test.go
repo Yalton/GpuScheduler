@@ -267,3 +267,40 @@ func TestModelExtractedAndBodyRestored(t *testing.T) {
 		}
 	}
 }
+
+func TestPassthroughSetsLight(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	t.Cleanup(up.Close)
+	u, _ := url.Parse(up.URL)
+	fs := &fakeSched{}
+	svc := &config.Service{Name: "svc", Priority: config.Batch, UpstreamURL: u,
+		Passthrough: []config.Matcher{{Method: "GET"}, {Method: "POST", Path: "/history"}}}
+	p := httptest.NewServer(New(svc, fs, slog.New(slog.NewTextHandler(io.Discard, nil))))
+	t.Cleanup(p.Close)
+
+	for _, c := range []struct{ method, path string }{
+		{"GET", "/history/1"}, {"POST", "/prompt"}, {"POST", "/history"}, {"HEAD", "/"},
+	} {
+		req, _ := http.NewRequest(c.method, p.URL+c.path, nil)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+	}
+	reqs, released := fs.snapshot()
+	var got []bool
+	for _, r := range reqs {
+		got = append(got, r.Light)
+	}
+	if want := []bool{true, false, true, false}; fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("Light = %v, want %v", got, want)
+	}
+	for deadline := time.Now().Add(2 * time.Second); released != 4 && time.Now().Before(deadline); {
+		time.Sleep(5 * time.Millisecond) // Release runs after the response is written
+		_, released = fs.snapshot()
+	}
+	if released != 4 {
+		t.Fatalf("released %d tickets, want 4", released)
+	}
+}

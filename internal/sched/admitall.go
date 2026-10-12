@@ -23,7 +23,7 @@ func (a *AdmitAll) Admit(ctx context.Context, req Request) (Ticket, error) {
 	if err := ctx.Err(); err != nil {
 		return Ticket{}, err
 	}
-	if req.Upgrade {
+	if req.Upgrade || req.Light {
 		return Ticket{Release: func() {}}, nil
 	}
 	a.mu.Lock()

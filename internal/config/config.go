@@ -77,7 +77,13 @@ type Service struct {
 	StartTimeout  *Duration `yaml:"start_timeout"`
 	Busy          Busy      `yaml:"busy"`
 	Unload        []Action  `yaml:"unload"`
-	Models        *Models   `yaml:"models"`
+	// Passthrough lists the requests that start no GPU work (status polls,
+	// page loads). One that matches is admitted at once, with no reservation,
+	// while the service is running. nil (left out) defaults to GET and HEAD
+	// for a service with a busy.probe and to none otherwise; an empty list
+	// turns it off.
+	Passthrough []Matcher `yaml:"passthrough"`
+	Models      *Models   `yaml:"models"`
 
 	// UpstreamURL is Upstream parsed by Load.
 	UpstreamURL *url.URL `yaml:"-"`
@@ -104,6 +110,23 @@ type Busy struct {
 	Probe *Probe    `yaml:"probe"`
 	Grace *Duration `yaml:"grace"`
 }
+
+// Matcher matches a request on its method, its path prefix, or both. Method is
+// upper-cased by Load.
+type Matcher struct {
+	Method string `yaml:"method"`
+	Path   string `yaml:"path"`
+}
+
+// Match reports whether a request with this method and path matches.
+func (m Matcher) Match(method, path string) bool {
+	return (m.Method == "" || strings.EqualFold(m.Method, method)) && strings.HasPrefix(path, m.Path)
+}
+
+// DefaultPassthrough is the passthrough of a service with a busy.probe that
+// leaves the field out: its jobs are submitted by POST, and the probe tracks
+// them.
+func DefaultPassthrough() []Matcher { return []Matcher{{Method: "GET"}, {Method: "HEAD"}} }
 
 // Probe polls an upstream path and evaluates a jq expression on the JSON reply.
 type Probe struct {
@@ -246,6 +269,9 @@ func (c *Config) applyDefaults() {
 		orDefault(&s.Busy.Grace, d.BusyGrace.Duration)
 		if s.Busy.Probe != nil {
 			orDefault(&s.Busy.Probe.Interval, time.Second)
+			if s.Passthrough == nil {
+				s.Passthrough = DefaultPassthrough()
+			}
 		}
 		if s.Models != nil && s.Models.Loaded != nil {
 			orDefault(&s.Models.Loaded.Probe.Interval, 5*time.Second)
@@ -311,6 +337,21 @@ func (c *Config) validate() error {
 		if p := s.Busy.Probe; p != nil {
 			if err := p.validate(); err != nil {
 				fail("%s.busy.probe: %v", at, err)
+			}
+		}
+		for i := range s.Passthrough {
+			m := &s.Passthrough[i]
+			m.Method = strings.ToUpper(m.Method)
+			switch {
+			case m.Method == "" && m.Path == "":
+				fail("%s.passthrough[%d]: needs method, path or both", at, i)
+			case m.Path != "" && !strings.HasPrefix(m.Path, "/"):
+				fail("%s.passthrough[%d].path: must start with /", at, i)
+			}
+			switch m.Method {
+			case "", "GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS":
+			default:
+				fail("%s.passthrough[%d].method %q: not supported", at, i, m.Method)
 			}
 		}
 		for i, a := range s.Unload {

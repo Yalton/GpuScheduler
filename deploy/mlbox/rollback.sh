@@ -4,8 +4,9 @@
 #
 #   bash ~/Documents/Docker/gpusched/rollback.sh [BACKUP_DIR] [--ollama-only]
 #
-# BACKUP_DIR defaults to the newest ~/gpusched-backup-*/. It holds the
-# pre-switch files under files/<absolute path>.
+# BACKUP_DIR defaults to the newest ~/gpusched-backup-*/ that has a files/
+# directory (the pre-switch files, under files/<absolute path>). Backups made
+# for later gpusched updates hold only gpusched's own files and are skipped.
 #
 # Full rollback: stop and remove the gpusched container, restore the Traefik,
 # Sablier and Ollama files, recreate Ollama (publishes 0.0.0.0:11434 again,
@@ -29,7 +30,8 @@ for a in "$@"; do
   esac
 done
 if [ -z "$BACKUP" ]; then
-  BACKUP=$(ls -d "$HOME"/gpusched-backup-*/ 2>/dev/null | sort | tail -1 || true)
+  BACKUP=$(ls -d "$HOME"/gpusched-backup-*/files/ 2>/dev/null | sort | tail -1 || true)
+  BACKUP=${BACKUP%/files/}
 fi
 BACKUP=${BACKUP%/}
 [ -d "$BACKUP/files" ] || { echo "no backup at '$BACKUP' (want BACKUP_DIR/files/...)" >&2; exit 1; }
