@@ -180,6 +180,9 @@ type Decision struct {
 	// Light marks an admission of a light request to a running unit: no
 	// reservation, not in flight, nothing to release.
 	Light bool
+	// Upgrade marks an admission of a WebSocket or other upgraded connection:
+	// it needs the unit running but is not a job.
+	Upgrade bool
 
 	// The VRAM numbers behind the decision, for logs (0 when not known, e.g.
 	// an admission after a start). For admit and start: NeedMiB is what the
@@ -512,7 +515,7 @@ func (c *Core) StartDone(now time.Time, unit string, err error) {
 		u.lastEnd = now
 	}
 	for _, q := range waiters {
-		c.out = append(c.out, Decision{Kind: DecideAdmit, ID: q.id, Unit: unit, Waited: now.Sub(q.arrived)})
+		c.out = append(c.out, Decision{Kind: DecideAdmit, ID: q.id, Unit: unit, Waited: now.Sub(q.arrived), Upgrade: q.upgrade})
 	}
 }
 
@@ -859,7 +862,7 @@ func (c *Core) admit(q *queued, u *unitState, now time.Time, need, room int) {
 	case Starting:
 		u.waiters = append(u.waiters, q)
 	default:
-		c.out = append(c.out, Decision{Kind: DecideAdmit, ID: q.id, Unit: u.cfg.Name, Waited: now.Sub(q.arrived), NeedMiB: need, HeadroomMiB: room})
+		c.out = append(c.out, Decision{Kind: DecideAdmit, ID: q.id, Unit: u.cfg.Name, Waited: now.Sub(q.arrived), Upgrade: q.upgrade, NeedMiB: need, HeadroomMiB: room})
 	}
 }
 

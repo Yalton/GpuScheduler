@@ -68,6 +68,12 @@ func New(svc *config.Service, s sched.Scheduler, log *slog.Logger, opts ...Optio
 			pr.Out.Header.Del(HeaderPriority)
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			if r.Context().Err() != nil {
+				// The client went away (gpusched-89e): not an upstream failure,
+				// and nobody is left to read an error body.
+				log.Debug("client gone", "path", r.URL.Path, "err", err)
+				return
+			}
 			log.Warn("upstream error", "path", r.URL.Path, "err", err)
 			writeError(w, http.StatusBadGateway, "upstream: "+err.Error())
 		},

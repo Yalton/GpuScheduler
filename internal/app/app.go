@@ -280,7 +280,7 @@ func (a *App) onSample(smp gpu.Sample) {
 // answer while a job starts does not make the unit look idle (gpusched-j5m).
 func (a *App) onDecision(d sched.Decision) {
 	a.metrics.decision(d)
-	if d.Kind == sched.DecideAdmit && !d.Light && a.poller != nil {
+	if d.Kind == sched.DecideAdmit && !d.Light && !d.Upgrade && a.poller != nil {
 		a.poller.Admitted(d.Unit)
 	}
 }
