@@ -70,7 +70,7 @@ type GPUStatus struct {
 type ServiceStatus struct {
 	Name        string `json:"name"`
 	Listen      string `json:"listen"`
-	State       string `json:"state"` // stopped, starting, idle, busy, unloading, unknown
+	State       string `json:"state"` // stopped, parked, starting, idle, busy, unloading, unknown
 	UsedMiB     int    `json:"used_mib"`
 	PeakMiB     int    `json:"peak_mib"`
 	LearnedMiB  int    `json:"learned_mib,omitempty"`

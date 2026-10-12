@@ -121,7 +121,7 @@ func (s *sim) eval() {
 				u := s.c.units[d.Unit]
 				// Loaded when admitted; the same evaluation may have
 				// chosen it for unloading since (it is not in flight).
-				if u.phase != Loaded && u.phase != Unloading {
+				if u.phase != Loaded && u.phase != Unloading && !(u.phase == Stopped && u.parked) {
 					s.t.Fatalf("%s: light admission to %s in phase %s", s.now.Sub(t0), d.Unit, u.phase)
 				}
 				s.light[d.ID] = true
@@ -1144,4 +1144,140 @@ func TestPinnedUsageMakesNeverFit507(t *testing.T) {
 			t.Fatalf("queue = %d, want empty", len(s.c.queue))
 		}
 	})
+}
+
+// park unloads a loaded unit by hand with an http action that leaves it
+// running with held MiB (ComfyUI's /free leaves its CUDA context).
+func (s *sim) park(unit string, held int) {
+	s.t.Helper()
+	if err := s.c.Unload(s.now, unit, s.snap()); err != nil {
+		s.t.Fatal(err)
+	}
+	s.eval()
+	if !s.pendingU[unit] {
+		s.t.Fatalf("%s: no unload decided", unit)
+	}
+	delete(s.pendingU, unit)
+	s.used[unit] = held
+	s.c.UnloadDone(s.now, unit, nil)
+	s.c.SetParked(unit, true)
+	s.eval()
+}
+
+func unitStatus(s *sim, unit string) ServiceStatus {
+	for _, st := range s.c.Status(s.now, s.snap()).Services {
+		if st.Name == unit {
+			return st
+		}
+	}
+	return ServiceStatus{}
+}
+
+// gpusched-v4a: a unit freed by an http unload action whose process still
+// runs is parked: not loaded for admission, its residual VRAM counted as its
+// own, light requests passed through, and stopped after idle_stop_after from
+// its last use.
+func TestParkedUnitIdleStops(t *testing.T) {
+	s := newSim(t, testUnits(nil))
+	s.load("wan")
+	s.advance(5 * time.Minute)
+	s.park("wan", 526)
+	st := unitStatus(s, "wan")
+	if st.State != "parked" || st.UsedMiB != 526 || st.ReservedMiB != 526 {
+		t.Fatalf("status = %+v", st)
+	}
+	if h, want := s.c.headroom(s.now, s.snap()), capaMiB-526; h != want {
+		t.Fatalf("headroom %d, want %d", h, want)
+	}
+	if p := s.c.Phase("wan"); p != Stopped {
+		t.Fatalf("phase %s", p)
+	}
+
+	// A status poll passes through; it neither starts the unit nor resets its
+	// idle clock.
+	poll := s.lightReq("wan")
+	s.mustAdmitted(poll, true)
+	if !s.light[poll] || len(s.starts) != 1 {
+		t.Fatalf("light %v, starts %v", s.light[poll], s.starts)
+	}
+
+	if next := s.c.NextWake(s.now); !next.Equal(t0.Add(30 * time.Minute)) {
+		t.Fatalf("NextWake = %v, want 30m (last use + idle_stop_after)", next.Sub(t0))
+	}
+	s.advance(24*time.Minute + 59*time.Second)
+	if len(s.unloads) != 1 {
+		t.Fatalf("early idle stop: %v", s.unloads)
+	}
+	s.advance(time.Second)
+	if !slices.Equal(s.unloads, []string{"wan", "wan"}) {
+		t.Fatalf("unloads = %v", s.unloads)
+	}
+	// The stop fails: still parked, retried after EvictRetryAfter.
+	s.unloaded("wan", errors.New("stop failed"))
+	if st := unitStatus(s, "wan"); st.State != "parked" {
+		t.Fatalf("after failed stop: %+v", st)
+	}
+	s.advance(EvictRetryAfter)
+	if len(s.unloads) != 3 {
+		t.Fatalf("not retried: %v", s.unloads)
+	}
+	s.unloaded("wan", nil)
+	if st := unitStatus(s, "wan"); st.State != "stopped" || st.UsedMiB != 0 {
+		t.Fatalf("after stop: %+v", st)
+	}
+	s.advance(time.Hour)
+	if len(s.unloads) != 3 {
+		t.Fatalf("stopped unit unloaded again: %v", s.unloads)
+	}
+}
+
+func TestParkedUnitManualUnloadAndStart(t *testing.T) {
+	s := newSim(t, testUnits(nil))
+	s.load("wan")
+	s.advance(2 * time.Minute)
+	s.park("wan", 526)
+	// A manual unload runs the remaining actions.
+	if err := s.c.Unload(s.now, "wan", s.snap()); err != nil {
+		t.Fatal(err)
+	}
+	s.eval()
+	if !slices.Equal(s.unloads, []string{"wan", "wan"}) {
+		t.Fatalf("unloads = %v", s.unloads)
+	}
+	s.unloaded("wan", nil)
+	if err := s.c.Unload(s.now, "wan", s.snap()); err != nil || len(s.unloads) != 2 {
+		t.Fatalf("unload of stopped unit: %v %v", err, s.unloads)
+	}
+
+	// A job for a parked unit starts it (the start is cheap: it runs) and
+	// needs its peak less what it holds.
+	s.load("wan")
+	s.advance(2 * time.Minute)
+	s.park("wan", 526)
+	id := s.req("wan", config.Batch)
+	if !s.starting["wan"] {
+		t.Fatal("not starting")
+	}
+	s.settle()
+	s.mustAdmitted(id, true)
+	if st := unitStatus(s, "wan"); st.State != "busy" {
+		t.Fatalf("state %s", st.State)
+	}
+	if s.c.units["wan"].parked {
+		t.Fatal("still parked after start")
+	}
+}
+
+func TestParkedUnitIsEvicted(t *testing.T) {
+	s := newSim(t, testUnits(nil))
+	s.load("wan")
+	s.advance(2 * time.Minute)
+	s.park("wan", 526)
+	s.c.AddUnit(UnitConfig{Name: "big", VRAMMiB: capaMiB - 100, QueueTimeout: time.Hour})
+	id := s.req("big", config.Batch)
+	if !slices.Equal(s.unloads, []string{"wan", "wan"}) {
+		t.Fatalf("unloads = %v, want the parked wan evicted", s.unloads)
+	}
+	s.settle()
+	s.mustAdmitted(id, true)
 }

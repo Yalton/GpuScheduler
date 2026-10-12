@@ -4,6 +4,12 @@
 // the JSON reply, and reports busy transitions through a callback. Wire the
 // callback to sched.Broker.SetBusy; in-flight counting and busy.grace live in
 // the scheduler, not here.
+//
+// A probe that fails or times out keeps the last state, except after a
+// request was admitted to the unit (Poller.Admitted) since the last
+// successful probe that said idle: then the unit counts as busy, because the
+// job may be running while the service is too busy to answer (ACE-Step loads
+// its models for the first job, gpusched-j5m).
 package busy
 
 import (
@@ -16,14 +22,13 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/itchyny/gojq"
 
 	"gpusched/internal/config"
 )
-
-const requestTimeout = 5 * time.Second
 
 // Options configures New. Notify is required.
 type Options struct {
@@ -40,7 +45,13 @@ type probe struct {
 	unit     string
 	url      string
 	interval time.Duration
+	timeout  time.Duration
 	code     *gojq.Code
+
+	// admitted counts requests admitted to the unit; idleAt is its value
+	// when the last successful probe that said idle was sent.
+	admitted atomic.Uint64
+	idleAt   uint64 // only touched by run, or by SetLoaded after run exits
 
 	mu      sync.Mutex // serialises SetLoaded for this unit
 	cancel  context.CancelFunc
@@ -91,7 +102,11 @@ func New(ctx context.Context, services map[string]*config.Service, opt Options) 
 		if pr.Interval != nil && pr.Interval.Duration > 0 {
 			iv = pr.Interval.Duration
 		}
-		p.probes[name] = &probe{unit: name, url: u, interval: iv, code: code}
+		to := config.DefaultProbeTimeout
+		if pr.Timeout != nil && pr.Timeout.Duration > 0 {
+			to = pr.Timeout.Duration
+		}
+		p.probes[name] = &probe{unit: name, url: u, interval: iv, timeout: to, code: code}
 	}
 	return p, nil
 }
@@ -113,6 +128,16 @@ func probeURL(upstream *url.URL, path string) (string, error) {
 
 // Probed reports whether unit has a busy.probe.
 func (p *Poller) Probed(unit string) bool { _, ok := p.probes[unit]; return ok }
+
+// Admitted records that a request was admitted to unit (the scheduler's
+// admit decisions, not passthrough). Until a probe sent after it answers
+// idle, a failed probe reports the unit busy. It is cheap and safe to call
+// with the scheduler's lock held. Units without a probe are ignored.
+func (p *Poller) Admitted(unit string) {
+	if pr := p.probes[unit]; pr != nil {
+		pr.admitted.Add(1)
+	}
+}
 
 // SetLoaded starts polling unit when loaded is true and stops it when false.
 // Both are idempotent. Stopping waits for the poll goroutine to exit, and if
@@ -143,6 +168,7 @@ func (p *Poller) SetLoaded(unit string, loaded bool) {
 	pr.cancel()
 	<-pr.done
 	pr.cancel, pr.done = nil, nil
+	pr.idleAt = pr.admitted.Load() // a stopped unit runs no job
 	if pr.lastRep {
 		pr.lastRep = false
 		p.opt.Notify(unit, false)
@@ -177,24 +203,38 @@ func (p *Poller) run(ctx context.Context, pr *probe, done chan struct{}) {
 			return
 		case <-t.C:
 		}
+		seq := pr.admitted.Load()
 		busy, err := p.poll(ctx, pr)
 		if ctx.Err() != nil {
 			return
 		}
 		if err != nil {
 			// Keep the last state: a flaky probe must not let the
-			// scheduler evict a service mid-job.
-			p.opt.Logger.Warn("busy probe failed", "service", pr.unit, "url", pr.url, "err", err, "keeping_busy", pr.lastRep)
-		} else if busy != pr.lastRep {
-			pr.lastRep = busy
-			p.opt.Notify(pr.unit, busy)
+			// scheduler evict a service mid-job. And a request admitted
+			// since the last idle answer may be a job the service is
+			// too busy to report: count it as busy.
+			pending := pr.admitted.Load() != pr.idleAt
+			if pending && !pr.lastRep {
+				pr.lastRep = true
+				p.opt.Notify(pr.unit, true)
+			}
+			p.opt.Logger.Warn("busy probe failed", "service", pr.unit, "url", pr.url, "err", err,
+				"keeping_busy", pr.lastRep, "admitted_since_idle", pending)
+		} else {
+			if !busy {
+				pr.idleAt = seq
+			}
+			if busy != pr.lastRep {
+				pr.lastRep = busy
+				p.opt.Notify(pr.unit, busy)
+			}
 		}
 		t.Reset(pr.interval)
 	}
 }
 
 func (p *Poller) poll(ctx context.Context, pr *probe) (bool, error) {
-	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
+	ctx, cancel := context.WithTimeout(ctx, pr.timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, pr.url, nil)
 	if err != nil {

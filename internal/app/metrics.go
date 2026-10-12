@@ -111,7 +111,7 @@ var (
 	descGPU      = prometheus.NewDesc("gpusched_gpu_mib", "GPU memory: total, used, foreign, reserve and headroom.", []string{"kind"}, nil)
 )
 
-var unitStates = []string{"stopped", "starting", "idle", "busy", "unloading"}
+var unitStates = []string{"stopped", "parked", "starting", "idle", "busy", "unloading"}
 
 // statusCollector turns sched.Status into gauges at scrape time.
 type statusCollector struct{ status func() sched.Status }

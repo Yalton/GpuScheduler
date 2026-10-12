@@ -86,13 +86,15 @@ One YAML file, default `/etc/gpusched.yaml`. Unknown keys are errors. Durations 
 | `queue_timeout` | `defaults.queue_timeout` | Per-service queue wait |
 | `idle_stop_after` | `defaults.idle_stop_after` | Per-service idle stop |
 | `start_timeout` | `defaults.start_timeout` | Per-service start wait |
-| `busy.probe` | none | Probe for jobs that outlive the HTTP call; see below |
+| `busy.probe` | none | Probe for jobs that outlive the HTTP call: `path`, `expr`, `interval` (default `1s`) and `timeout` (default `5s`, per request); see below |
 | `busy.grace` | `defaults.busy_grace` | Per-service grace after the last request. Protects against batch requests and idle stop only; an interactive request may end it |
 | `passthrough` | `[{method: GET}, {method: HEAD}]` with a `busy.probe`, else none | Requests that start no GPU work (status polls, page loads): a list of `{method, path}` matchers, path is a prefix, both must match when both are set. A match to a running service is proxied at once with no reservation and does not make it busy. `[]` turns it off |
 | `unload` | none | Ordered unload actions: `{http: {method, path, body}}` or `stop`. `method` defaults to `POST`; `GET`, `POST`, `PUT`, `DELETE`, `PATCH` are allowed. `stop` is not allowed with driver `none` |
 | `models` | none | Per-model units for Ollama-style servers; see below |
 
 Without `unload`, a service is unloaded the way its driver stops it.
+
+An unload stops at the first action that frees the VRAM. If that is an `http` action and actions remain (ComfyUI: `/free`, then `stop`), the service keeps running with what it still holds (a CUDA context) and shows as `parked`: it counts as stopped for admission, its leftover VRAM counts as its own, and passthrough requests still reach it. The remaining actions run when `idle_stop_after` has passed since its last use, when it is evicted to make room, or on a manual unload. A request that needs the GPU starts it again (a no-op start, since it is running).
 
 ### Lifecycle drivers
 
@@ -110,7 +112,9 @@ Without `unload`, a service is unloaded the way its driver stops it.
 
 By default a service is busy while a proxied request is in flight. That is right for synchronous APIs. Open WebSocket connections do not count, so a browser tab left open does not pin a service.
 
-Some services accept a job and return at once. Give those a `busy.probe`: gpusched polls `path` while the service is loaded (every `interval`, default `1s`) and evaluates the jq expression `expr` on the JSON reply. Any result other than false or null means busy.
+Some services accept a job and return at once. Give those a `busy.probe`: gpusched polls `path` while the service is loaded (every `interval`, default `1s`, each request bounded by `timeout`, default `5s`) and evaluates the jq expression `expr` on the JSON reply. Any result other than false or null means busy.
+
+A probe that fails or times out keeps the last answer, with one exception: if a request was admitted to the service since the last probe that answered idle, the service counts as busy until a probe answers again. A service that is too busy loading models to answer (ACE-Step's first job) therefore never looks idle. Raise `timeout` for such a service; mlbox uses `60s` for ACE-Step. The probe is paused before gpusched stops the service, so a deliberate stop logs no probe failures.
 
 ```yaml
 # ComfyUI: running or pending jobs
@@ -172,7 +176,7 @@ All on `admin.listen`.
 | `GET /status` | GPU totals, each unit's state, used, peak and reserved VRAM, the queue and recent events |
 | `GET /metrics` | Prometheus metrics |
 | `POST /services/<name>/start` | Admit and start a service (evicting others if needed), leave it idle. Add `?model=<name>` for an Ollama model |
-| `POST /services/<name>/unload` | Unload a service or model (`?model=`). `409` if it is busy or not loaded |
+| `POST /services/<name>/unload` | Unload a service or model (`?model=`). On a parked service, runs its remaining unload actions (stop). `409` if it is busy or not loaded |
 
 Every proxied response carries `X-GPU-Wait-Ms`, the time spent waiting for admission. A client can send `X-GPU-Priority: batch` to lower its own request.
 
@@ -187,6 +191,5 @@ A request is admitted when the service's expected peak minus what it already hol
 - A service with `driver: none` and no `models` block (a single-model vLLM, say) has its process VRAM counted as foreign, and it is counted again as its own reservation while busy. Ollama with a `models` block is not affected.
 - A model that is not in `models.vram_mib` and has not been seen in Ollama's loaded list has an unknown peak, so the first request for it unloads everything else. Listing the models you use avoids this.
 - A request for a model name that does not exist (a typo, or a model not pulled) creates a unit and can evict idle models before Ollama answers 404.
-- With pinned services, a request that could never fit next to them is not rejected at once: it waits at the head of the queue, blocks the requests behind it, and ends in a 503 at `queue_timeout`.
-- The `Retry-After` on a 503 is the service's `queue_timeout`, not an estimate from recent job times.
+- A service whose `busy.probe` stops answering after a request was admitted stays busy (never evicted or idle-stopped) until the probe answers again or the service stops. An open WebSocket admitted to it counts as such a request.
 - The `systemd` driver needs gpusched on the host, and `command` services without a `pidfile` have their VRAM counted as foreign (see the driver table).

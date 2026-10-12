@@ -30,8 +30,7 @@ defaults:
 # as it runs, so a long grace only made the next interactive request wait. An
 # interactive request may also end another unit's grace or evict it if it has
 # nothing in flight (docs/design.md section 5). The web UIs keep 60s so a user
-# does not lose the loaded model between two clicks; acestep keeps 60s because
-# its busy probe can miss a job while the models load (gpusched-j5m).
+# does not lose the loaded model between two clicks, and acestep keeps 60s too.
 #
 # passthrough (gpusched-ckd): services with a busy.probe default to GET and HEAD
 # passing straight through while running (status polls, page loads, /view);
@@ -125,7 +124,10 @@ services:
       grace: 60s
     # passthrough: default GET and HEAD (/history, /queue, /view, /system_stats).
     unload:
-      # Drops it to about 526 MiB (the CUDA context) without a restart.
+      # Drops it to about 526 MiB (the CUDA context) without a restart. The
+      # unit is then "parked": the container keeps running until
+      # idle_stop_after from its last use, an eviction or a manual unload
+      # runs the stop (gpusched-v4a).
       - { http: { method: POST, path: /free, body: '{"unload_models":true,"free_memory":true}' } }
       - stop
 
@@ -140,7 +142,10 @@ services:
     busy:
       # Jobs are submitted with POST /release_task and polled with
       # /query_result. /v1/stats counts the job store (no API key set on mlbox).
-      probe: { path: /v1/stats, expr: '(.data.jobs.running + .data.jobs.queued + .data.queue_size) > 0' }
-      grace: 60s              # the probe can miss a job during model load (gpusched-j5m)
+      # /v1/stats stalls for about 40 s while the first job loads the models
+      # (gpusched-j5m), so the probe waits up to 60 s. A probe that still fails
+      # after a request was admitted counts as busy.
+      probe: { path: /v1/stats, expr: '(.data.jobs.running + .data.jobs.queued + .data.queue_size) > 0', timeout: 60s }
+      grace: 60s
     # passthrough: default GET and HEAD. Submit and /query_result are POSTs.
     unload: [stop]

@@ -27,6 +27,8 @@ const (
 	DefaultIdleStopAfter = 30 * time.Minute
 	DefaultStartTimeout  = 180 * time.Second
 	DefaultBusyGrace     = 60 * time.Second
+	// DefaultProbeTimeout bounds one busy.probe request.
+	DefaultProbeTimeout = 5 * time.Second
 )
 
 type Config struct {
@@ -134,6 +136,10 @@ type Probe struct {
 	Path     string    `yaml:"path"`
 	Expr     string    `yaml:"expr"`
 	Interval *Duration `yaml:"interval"`
+	// Timeout bounds one request (busy.probe only; default
+	// DefaultProbeTimeout). Some services answer slowly while they load
+	// models for a job (ACE-Step, gpusched-j5m).
+	Timeout *Duration `yaml:"timeout"`
 }
 
 // Action is one unload step: an HTTP call to the upstream, or "stop".
@@ -270,6 +276,7 @@ func (c *Config) applyDefaults() {
 		orDefault(&s.Busy.Grace, d.BusyGrace.Duration)
 		if s.Busy.Probe != nil {
 			orDefault(&s.Busy.Probe.Interval, time.Second)
+			orDefault(&s.Busy.Probe.Timeout, DefaultProbeTimeout)
 			if s.Passthrough == nil {
 				s.Passthrough = DefaultPassthrough()
 			}
@@ -373,6 +380,9 @@ func (c *Config) validate() error {
 				if err := m.Loaded.Probe.validate(); err != nil {
 					fail("%s.models.loaded.probe: %v", at, err)
 				}
+				if m.Loaded.Probe.Timeout != nil {
+					fail("%s.models.loaded.probe.timeout: not supported (only busy.probe has a timeout)", at)
+				}
 			}
 			for model, mib := range m.VRAMMiB {
 				if mib < 0 {
@@ -418,6 +428,9 @@ func (l Lifecycle) validate() error {
 func (p Probe) validate() error {
 	if !strings.HasPrefix(p.Path, "/") {
 		return errors.New("path: must start with /")
+	}
+	if p.Timeout != nil && p.Timeout.Duration <= 0 {
+		return errors.New("timeout: must be positive")
 	}
 	if p.Expr == "" {
 		return errors.New("expr: required")

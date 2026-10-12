@@ -30,7 +30,8 @@ func TestLoadFull(t *testing.T) {
 	}
 
 	cu := c.Services["comfyui"]
-	if cu.Busy.Probe == nil || cu.Busy.Probe.Path != "/queue" || cu.Busy.Probe.Interval.Duration != time.Second {
+	if cu.Busy.Probe == nil || cu.Busy.Probe.Path != "/queue" || cu.Busy.Probe.Interval.Duration != time.Second ||
+		cu.Busy.Probe.Timeout.Duration != DefaultProbeTimeout {
 		t.Errorf("comfyui probe = %+v", cu.Busy.Probe)
 	}
 	if len(cu.Unload) != 2 || cu.Unload[0].HTTP == nil || cu.Unload[0].HTTP.Path != "/free" || !cu.Unload[1].Stop {
@@ -115,6 +116,8 @@ services:
 		{"unload path", svc + "    unload: [{http: {path: free}}]\n", "must start with /"},
 		{"probe bad expr", svc + "    busy: {probe: {path: /queue, expr: \"(.a |\"}}\n", "busy.probe: expr:"},
 		{"probe without expr", svc + "    busy: {probe: {path: /queue}}\n", "expr: required"},
+		{"probe timeout zero", svc + "    busy: {probe: {path: /queue, expr: .a, timeout: 0}}\n", "busy.probe: timeout: must be positive"},
+		{"loaded probe timeout", "services:\n  a: {listen: ':1', upstream: 'http://a:1', lifecycle: {driver: none}, models: {key: json:.model, unload: {http: {path: /x}}, loaded: {probe: {path: /p, expr: '[]', timeout: 5s}}}}\n", "loaded.probe.timeout: not supported"},
 		{"models key", "services:\n  a: {listen: ':1', upstream: 'http://a:1', lifecycle: {driver: none}, models: {key: model, unload: {http: {path: /x}}}}\n", "want json:<path>"},
 		{"models unload stop", "services:\n  a: {listen: ':1', upstream: 'http://a:1', lifecycle: {driver: none}, models: {key: json:.model, unload: stop}}\n", "http action is required"},
 		{"negative vram", svc + "    vram_mib: -1\n", "must not be negative"},
@@ -213,5 +216,22 @@ services:
 	}
 	if p := c.Services["explicit"].Passthrough[0].Method; p != "GET" {
 		t.Errorf("method = %q, want upper-cased GET", p)
+	}
+}
+
+func TestProbeTimeout(t *testing.T) {
+	c, err := Parse([]byte(`
+services:
+  a:
+    listen: ":1"
+    upstream: "http://a:1"
+    lifecycle: { driver: docker, container: a }
+    busy: { probe: { path: /v1/stats, expr: '.n > 0', timeout: 60s } }
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := c.Services["a"].Busy.Probe.Timeout.Duration; d != time.Minute {
+		t.Errorf("timeout = %v, want 1m", d)
 	}
 }

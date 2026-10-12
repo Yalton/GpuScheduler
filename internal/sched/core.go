@@ -196,9 +196,15 @@ type unitState struct {
 	lastUsed   time.Time       // LRU key and idle clock
 	skipUntil  time.Time       // eviction skipped after a failed unload
 	backfilled bool            // admitted by backfill and still busy
-	waiters    []*queued       // admitted, waiting for the unit to be ready
 	jobStarts  []time.Time     // admit times of the jobs in flight, oldest first
 	jobDurs    []time.Duration // last jobHistory job durations, admit to release
+	// parked: stopped as far as admission goes, but an http unload action
+	// freed the VRAM and left the process running with what it still holds
+	// (ComfyUI's /free leaves a CUDA context of about 526 MiB). Its remaining
+	// unload actions (stop) run on idle stop, eviction or a manual unload
+	// (gpusched-v4a). Only meaningful while phase is Stopped.
+	parked  bool
+	waiters []*queued // admitted, waiting for the unit to be ready
 }
 
 type queued struct {
@@ -316,6 +322,9 @@ func (c *Core) need(u *unitState, q *queued, now time.Time, s VRAMSnapshot) int 
 // nothing in flight and no busy signal (gpusched-26j). A unit that is active
 // is never evicted.
 func (c *Core) evictable(u *unitState, now time.Time, prio config.Priority) bool {
+	if u.phase == Stopped && u.parked {
+		return !u.cfg.Pin && !now.Before(u.skipUntil)
+	}
 	if u.phase != Loaded || u.cfg.Pin || now.Before(u.skipUntil) || u.active() {
 		return false
 	}
@@ -468,6 +477,7 @@ func (c *Core) StartDone(now time.Time, unit string, err error) {
 		return
 	}
 	u.phase = Loaded
+	u.parked = false
 	u.lastUsed = now
 	if u.inFlight == 0 {
 		u.lastEnd = now
@@ -477,10 +487,11 @@ func (c *Core) StartDone(now time.Time, unit string, err error) {
 	}
 }
 
-// UnloadDone reports the end of an unload. On success the unit is stopped; the
-// caller's VRAM view must already show the released memory. On failure the
-// unit stays loaded and is skipped as an eviction candidate for
-// EvictRetryAfter.
+// UnloadDone reports the end of an unload. On success the unit is stopped
+// (parked if the caller then calls SetParked); the caller's VRAM view must
+// already show the released memory. On failure the unit goes back to what it
+// was, loaded or parked, and is skipped as an eviction candidate (and, if
+// parked, for idle stop) for EvictRetryAfter.
 func (c *Core) UnloadDone(now time.Time, unit string, err error) {
 	u := c.units[unit]
 	if u == nil || u.phase != Unloading {
@@ -488,11 +499,27 @@ func (c *Core) UnloadDone(now time.Time, unit string, err error) {
 	}
 	if err != nil {
 		u.phase = Loaded
+		if u.parked {
+			u.phase = Stopped
+		}
 		u.skipUntil = now.Add(EvictRetryAfter)
 		return
 	}
 	u.phase = Stopped
+	u.parked = false
 	u.extBusy = false
+}
+
+// SetParked marks a stopped unit as parked (its process still runs after an
+// http unload action, and its remaining unload actions are still to run) or
+// clears the mark. It is ignored unless the unit is stopped: a parked unit
+// being unloaded stays parked until its unload ends.
+func (c *Core) SetParked(unit string, parked bool) {
+	u := c.units[unit]
+	if u == nil || u.phase != Stopped {
+		return
+	}
+	u.parked = parked
 }
 
 // SetBusy is the external busy signal (busy.probe, bead .5). Grace runs from
@@ -527,6 +554,7 @@ func (c *Core) SetRunning(now time.Time, unit string, running bool) {
 	switch {
 	case running && u.phase == Stopped:
 		u.phase = Loaded
+		u.parked = false
 		u.lastUsed = now
 	case !running && u.phase == Loaded:
 		u.phase = Stopped
@@ -543,14 +571,18 @@ var (
 )
 
 // Unload asks for a manual unload of a loaded, not busy unit (admin API). It
-// returns nil and decides nothing if the unit is already stopped. Pinned units
-// may be unloaded by hand. The DecideUnload decision comes out of the next
-// Evaluate.
+// returns nil and decides nothing if the unit is already stopped, unless it
+// is parked: then its remaining unload actions run. Pinned units may be
+// unloaded by hand. The DecideUnload decision comes out of the next Evaluate.
 func (c *Core) Unload(now time.Time, unit string, s VRAMSnapshot) error {
 	u := c.units[unit]
 	switch {
 	case u == nil:
 		return ErrUnknownUnit
+	case u.phase == Stopped && u.parked:
+		u.phase = Unloading
+		c.out = append(c.out, Decision{Kind: DecideUnload, Unit: unit, Reason: "manual", UsedMiB: used(u, s)})
+		return nil
 	case u.phase == Stopped:
 		return nil
 	case u.phase != Loaded:
@@ -593,7 +625,7 @@ func (c *Core) Evaluate(now time.Time, s VRAMSnapshot) []Decision {
 	// start the unit, after the unload if one is in progress).
 	kept := c.queue[:0]
 	for _, q := range c.queue {
-		if q.light && c.units[q.unit].phase == Loaded {
+		if u := c.units[q.unit]; q.light && (u.phase == Loaded || (u.phase == Stopped && u.parked)) {
 			c.out = append(c.out, Decision{Kind: DecideAdmit, ID: q.id, Unit: q.unit, Waited: now.Sub(q.arrived), Light: true})
 			continue
 		}
@@ -657,10 +689,11 @@ func (c *Core) Evaluate(now time.Time, s VRAMSnapshot) []Decision {
 	}
 	c.queue = kept
 
-	// Idle stop.
+	// Idle stop, also of a parked unit (its idle clock kept running from its
+	// last use).
 	for _, n := range c.order {
 		u := c.units[n]
-		if u.phase != Loaded || u.cfg.Pin || u.cfg.IdleStopAfter <= 0 || u.busy(now) || c.hasQueued(n) {
+		if !c.idleStoppable(u, now) || u.cfg.Pin || u.cfg.IdleStopAfter <= 0 || u.busy(now) || c.hasQueued(n) {
 			continue
 		}
 		if !now.Before(lastActive(u).Add(u.cfg.IdleStopAfter)) {
@@ -672,6 +705,11 @@ func (c *Core) Evaluate(now time.Time, s VRAMSnapshot) []Decision {
 	out := c.out
 	c.out = nil
 	return out
+}
+
+// idleStoppable: loaded, or parked and not skipped after a failed unload.
+func (c *Core) idleStoppable(u *unitState, now time.Time) bool {
+	return u.phase == Loaded || (u.phase == Stopped && u.parked && !now.Before(u.skipUntil))
 }
 
 func lastActive(u *unitState) time.Time {
@@ -928,6 +966,13 @@ func (c *Core) NextWake(now time.Time) time.Time {
 	}
 	for _, n := range c.order {
 		u := c.units[n]
+		if u.phase == Stopped && u.parked {
+			consider(u.skipUntil)
+			if u.cfg.IdleStopAfter > 0 && !u.cfg.Pin {
+				consider(lastActive(u).Add(u.cfg.IdleStopAfter))
+			}
+			continue
+		}
 		if u.phase != Loaded {
 			continue
 		}
@@ -956,6 +1001,9 @@ func (c *Core) Status(now time.Time, s VRAMSnapshot) Status {
 	for _, n := range c.order {
 		u := c.units[n]
 		state := u.phase.String()
+		if u.phase == Stopped && u.parked {
+			state = "parked"
+		}
 		if u.phase == Loaded {
 			state = "idle"
 			if u.busy(now) {

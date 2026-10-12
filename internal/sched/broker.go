@@ -26,6 +26,16 @@ type Control interface {
 	Unload(ctx context.Context) error
 }
 
+// Parker is implemented by a Control whose Unload may free the VRAM with an
+// http action and leave the unit's process running, with unload actions
+// still to run (ComfyUI: /free, then stop). After a successful Unload the
+// broker asks Parked; if true the unit is parked: stopped for admission, but
+// a later idle stop, eviction or manual unload calls Unload again, which
+// must then run the remaining actions (gpusched-v4a).
+type Parker interface {
+	Parked() bool
+}
+
 // Clock is time for the broker; tests use a fake.
 type Clock interface {
 	Now() time.Time
@@ -195,6 +205,12 @@ func (b *Broker) SetRunning(unit string, running bool) {
 	b.locked(func(now time.Time) { b.core.SetRunning(now, unit, running) })
 }
 
+// SetParked reconciles whether a stopped unit is parked (its process still
+// runs after an http unload action). See Parker.
+func (b *Broker) SetParked(unit string, parked bool) {
+	b.locked(func(time.Time) { b.core.SetParked(unit, parked) })
+}
+
 // AddUnit adds a unit at run time with its Control (internal/models: a model
 // first seen in a request or in /api/ps). It returns false, and changes
 // nothing, if the unit exists.
@@ -223,7 +239,7 @@ func (b *Broker) HasUnit(name string) bool {
 
 // Unload unloads a unit by hand (admin API) and waits until the unload has
 // finished. It fails with ErrUnknownUnit, ErrBusy or ErrNotLoaded (starting),
-// returns nil at once for a stopped unit, and joins an unload already in
+// returns nil at once for a stopped unit that is not parked, and joins an unload already in
 // progress.
 func (b *Broker) Unload(ctx context.Context, unit string) error {
 	b.mu.Lock()
@@ -403,16 +419,23 @@ func (b *Broker) runUnload(unit, reason string) {
 	ctx, cancel := context.WithTimeout(context.Background(), b.opt.UnloadTimeout)
 	defer cancel()
 	err := errNoControl(unit)
+	parked := false
 	if ctl != nil {
 		err = ctl.Unload(ctx)
+		if p, ok := ctl.(Parker); ok && err == nil {
+			parked = p.Parked()
+		}
 	}
 	if err != nil {
 		b.opt.Log.Warn("unload failed", "unit", unit, "reason", reason, "err", err)
 	} else {
-		b.opt.Log.Info("unloaded", "unit", unit, "reason", reason, "used_mib", b.opt.View.Snapshot().UsedMiB[unit])
+		b.opt.Log.Info("unloaded", "unit", unit, "reason", reason, "used_mib", b.opt.View.Snapshot().UsedMiB[unit], "parked", parked)
 	}
 	b.locked(func(now time.Time) {
 		b.core.UnloadDone(now, unit, err)
+		if parked {
+			b.core.SetParked(unit, true)
+		}
 		if h := b.opt.Hooks.UnloadDone; h != nil {
 			h(unit, reason, err)
 		}
