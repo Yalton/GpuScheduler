@@ -19,19 +19,24 @@ import (
 	"gpusched/internal/sched"
 )
 
-// fakeOllama serves the Ollama endpoints gpusched sees. A request for a model
-// loads it (size from sizes, MiB); /api/generate with keep_alive 0 unloads it.
+// fakeOllama serves the Ollama endpoints gpusched sees. sizes are the
+// installed models (MiB in VRAM; /api/tags reports a file of 3/4 of that). A
+// request for an installed model loads it; any other model is answered 404,
+// as Ollama does. /api/generate with keep_alive 0 unloads a model.
 type fakeOllama struct {
-	t     *testing.T
-	mu    sync.Mutex
-	sizes map[string]int  // MiB by model
-	load  map[string]bool // loaded models
-	seen  []string        // "path model body-intact"
-	unl   []string        // models unloaded
+	t      *testing.T
+	mu     sync.Mutex
+	sizes  map[string]int  // MiB by model
+	load   map[string]bool // loaded models
+	seen   []string        // "path model body-intact"
+	unl    []string        // models unloaded
+	hidden map[string]bool // loaded but not listed by /api/ps yet (still loading)
+	block  map[string]chan struct{}
+	tagsN  int // /api/tags calls
 }
 
 func newFakeOllama(t *testing.T, sizes map[string]int, loaded ...string) (*fakeOllama, *httptest.Server) {
-	f := &fakeOllama{t: t, sizes: sizes, load: map[string]bool{}}
+	f := &fakeOllama{t: t, sizes: sizes, load: map[string]bool{}, hidden: map[string]bool{}, block: map[string]chan struct{}{}}
 	for _, m := range loaded {
 		f.load[m] = true
 	}
@@ -54,8 +59,27 @@ func (f *fakeOllama) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			Models []m `json:"models"`
 		}{Models: []m{}}
 		for _, n := range sortedKeys(f.load) {
+			if f.hidden[n] {
+				continue
+			}
 			b := int64(f.sizes[n]) << 20
 			out.Models = append(out.Models, m{Name: n, Model: n, Size: b, SizeVRAM: b})
+		}
+		_ = json.NewEncoder(w).Encode(out)
+		return
+	}
+	if r.URL.Path == "/api/tags" {
+		f.tagsN++
+		type m struct {
+			Name  string `json:"name"`
+			Model string `json:"model"`
+			Size  int64  `json:"size"`
+		}
+		out := struct {
+			Models []m `json:"models"`
+		}{Models: []m{}}
+		for n, mib := range f.sizes {
+			out.Models = append(out.Models, m{Name: n, Model: n, Size: int64(mib) << 20 * 3 / 4})
 		}
 		_ = json.NewEncoder(w).Encode(out)
 		return
@@ -75,9 +99,19 @@ func (f *fakeOllama) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		name += ":latest"
 	}
 	switch r.URL.Path {
-	case "/api/generate", "/api/chat", "/api/embed", "/v1/chat/completions":
+	case "/api/generate", "/api/chat", "/api/embed", "/v1/chat/completions", "/api/show":
 	default:
 		http.NotFound(w, r)
+		return
+	}
+	if _, ok := f.sizes[name]; !ok {
+		f.seen = append(f.seen, fmt.Sprintf("%s %s 404", r.URL.Path, req.Model))
+		w.WriteHeader(http.StatusNotFound)
+		fmt.Fprintf(w, `{"error":"model '%s' not found"}`, req.Model)
+		return
+	}
+	if r.URL.Path == "/api/show" {
+		fmt.Fprintf(w, `{"details":{"format":"gguf"},"model_info":{}}`)
 		return
 	}
 	if r.URL.Path == "/api/generate" && string(req.KeepAlive) == "0" {
@@ -87,6 +121,11 @@ func (f *fakeOllama) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	f.load[name] = true
+	if ch := f.block[name]; ch != nil {
+		f.mu.Unlock()
+		<-ch
+		f.mu.Lock()
+	}
 	f.seen = append(f.seen, fmt.Sprintf("%s %s %d", r.URL.Path, req.Model, len(req.Pad)))
 	fmt.Fprintf(w, `{"model":%q,"done":true}`, req.Model)
 }
@@ -116,7 +155,7 @@ func sortedKeys(m map[string]bool) []string {
 	return out
 }
 
-func ollamaConfig(t *testing.T, upstream string) *config.Config {
+func ollamaConfig(t *testing.T, upstream string, extra ...string) *config.Config {
 	t.Helper()
 	cfg, err := config.Parse([]byte(`
 gpu: { reserve_mib: 512 }
@@ -131,8 +170,8 @@ services:
       key: json:.model
       unload: { http: { method: POST, path: /api/generate, body: '{"model":"{{.Model}}","keep_alive":0}' } }
       loaded: { probe: { path: /api/ps, expr: '[.models[].name]' } }
-      vram_mib: { "qwen3:14b": 14400, "gemma3:27b": 17000, "mxbai-embed-large": 1100 }
-`))
+      vram_mib: { "qwen3:14b": 14400, "gemma3:27b": 17000, "mxbai-embed-large": 1100, "llama3:8b": 7500, "ghost:7b": 19000 }
+` + strings.Join(extra, "")))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -160,17 +199,35 @@ type rig struct {
 
 func newRig(t *testing.T, totalMiB int, loaded ...string) *rig {
 	t.Helper()
-	sizes := map[string]int{"qwen3:14b": 14400, "gemma3:27b": 17000, "mxbai-embed-large:latest": 1100, "phi4:latest": 9000}
+	return newRigWith(t, totalMiB, false, loaded...)
+}
+
+// newRigWith: with tags, the service has models.tags: /api/tags, and each
+// model unit added at run time gets its estimate as learned peak, as
+// internal/app does.
+func newRigWith(t *testing.T, totalMiB int, tags bool, loaded ...string) *rig {
+	t.Helper()
+	sizes := map[string]int{"qwen3:14b": 14400, "gemma3:27b": 17000, "mxbai-embed-large:latest": 1100, "phi4:latest": 9000, "llama3:8b": 7500}
 	fake, up := newFakeOllama(t, sizes, loaded...)
-	cfg := ollamaConfig(t, up.URL)
+	var extra []string
+	if tags {
+		extra = append(extra, "      tags: /api/tags\n")
+	}
+	cfg := ollamaConfig(t, up.URL, extra...)
 	svc := cfg.Services["ollama"]
-	tr, err := New(svc, Options{ReleasePoll: 5 * time.Millisecond})
+	var b *sched.Broker
+	tr, err := New(svc, Options{ReleasePoll: 5 * time.Millisecond, TagsRefresh: 50 * time.Millisecond,
+		OnUnit: func(unit string, est int) {
+			if est > 0 {
+				b.SetLearnedPeak(unit, est)
+			}
+		}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	controls := tr.Controls()
 	controls["ollama"] = noopControl{} // the server unit; bead .8 gives it the driver-none control
-	b := sched.NewBroker(sched.Options{
+	b = sched.NewBroker(sched.Options{
 		ReserveMiB: cfg.GPU.ReserveMiB,
 		Units:      sched.UnitsFromConfig(cfg),
 		View:       &view{total: totalMiB, fake: fake, tr: tr},
@@ -251,7 +308,7 @@ func TestUnitsFromConfigHasModelUnits(t *testing.T) {
 			t.Errorf("model unit %+v", u)
 		}
 	}
-	want := []string{"ollama", "ollama/gemma3:27b", "ollama/mxbai-embed-large", "ollama/qwen3:14b"}
+	want := []string{"ollama", "ollama/gemma3:27b", "ollama/ghost:7b", "ollama/llama3:8b", "ollama/mxbai-embed-large", "ollama/qwen3:14b"}
 	if !slices.Equal(names, want) {
 		t.Fatalf("units = %v, want %v", names, want)
 	}
@@ -358,6 +415,166 @@ func TestEvictsLoadedModelThroughUnloadModel(t *testing.T) {
 	}
 	if s := r.states()["ollama/qwen3:14b"]; s != "stopped" {
 		t.Errorf("qwen3:14b state %s after eviction", s)
+	}
+}
+
+// A model name that is not installed (a typo) gets no unit and no
+// reservation: Ollama answers 404 at once and nothing is evicted
+// (gpusched-741). The tags list is refetched on a miss, at most once per
+// TagsRefresh, so a model pulled meanwhile is found.
+func TestUnknownModelPassesThrough(t *testing.T) {
+	r := newRigWith(t, 24000, true, "qwen3:14b")
+	// ghost:7b is in vram_mib (19000, would clear the GPU) but not installed.
+	for _, m := range []string{"qwen3:14bb", "ghost:7b", "qwen3:14bb"} {
+		code, body := r.post(t, "/api/generate", `{"model":"`+m+`","prompt":"hi"}`)
+		if code != http.StatusNotFound || !strings.Contains(body, "not found") {
+			t.Fatalf("typo: %d %s", code, body)
+		}
+	}
+	loaded, seen, unloaded := r.fake.state()
+	if len(unloaded) != 0 || !slices.Equal(loaded, []string{"qwen3:14b"}) {
+		t.Errorf("typo evicted: loaded %v unloaded %v", loaded, unloaded)
+	}
+	if len(seen) != 3 {
+		t.Errorf("upstream saw %v", seen)
+	}
+	if _, ok := r.states()["ollama/qwen3:14bb"]; ok {
+		t.Errorf("typo got a unit: %v", r.states())
+	}
+	r.fake.mu.Lock()
+	n := r.fake.tagsN
+	r.fake.mu.Unlock()
+	if n < 1 || n > 3 {
+		t.Errorf("/api/tags fetched %d times for 3 misses", n)
+	}
+
+	// Pulled meanwhile: the next miss refetches and finds it.
+	r.fake.mu.Lock()
+	r.fake.sizes["tinyllama:latest"] = 700
+	r.fake.mu.Unlock()
+	if code, body := r.post(t, "/api/generate", `{"model":"tinyllama","prompt":"hi"}`); code != http.StatusOK {
+		t.Fatalf("tinyllama: %d %s", code, body)
+	}
+	if _, ok := r.states()["ollama/tinyllama"]; !ok {
+		t.Errorf("installed model got no unit: %v", r.states())
+	}
+	// Installed models and model-less requests are not checked against the list again.
+	r.fake.mu.Lock()
+	n = r.fake.tagsN
+	r.fake.mu.Unlock()
+	if code, _ := r.post(t, "/api/generate", `{"model":"qwen3:14b","prompt":"hi"}`); code != http.StatusOK {
+		t.Fatal(code)
+	}
+	r.fake.mu.Lock()
+	defer r.fake.mu.Unlock()
+	if r.fake.tagsN != n {
+		t.Errorf("known model refetched /api/tags")
+	}
+}
+
+// A model never loaded before (not in vram_mib, no learned peak) gets the
+// estimate from its /api/tags size instead of "the whole GPU", so it loads
+// beside an idle model it fits next to (gpusched-wxt).
+func TestNewModelEstimateFromTags(t *testing.T) {
+	r := newRigWith(t, 26000, true, "qwen3:14b")
+	// phi4: file 6750 MiB -> estimate 6750*1.2+1024 = 9124 <= 26000-512-14400.
+	if code, body := r.post(t, "/api/generate", `{"model":"phi4","prompt":"hi"}`); code != http.StatusOK {
+		t.Fatalf("phi4: %d %s", code, body)
+	}
+	if _, _, unloaded := r.fake.state(); len(unloaded) != 0 {
+		t.Errorf("unloaded %v, want nothing (phi4 fits beside qwen3:14b)", unloaded)
+	}
+	for _, s := range r.b.Status().Services {
+		if s.Name == "ollama/phi4" && s.LearnedMiB != EstimateMiB(int64(9000)<<20*3/4) {
+			t.Errorf("phi4 learned %d, want the estimate %d", s.LearnedMiB, EstimateMiB(int64(9000)<<20*3/4))
+		}
+	}
+	if got := EstimateMiB(9276198565); got != 11640 { // qwen3:14b on mlbox (size_vram 13708)
+		t.Errorf("EstimateMiB(qwen3:14b file) = %d", got)
+	}
+}
+
+// A cold-loaded model whose runner already holds VRAM but that /api/ps does
+// not list yet is not counted twice, as foreign and in its own reservation
+// (gpusched-3ab): llama3:8b (7500) fits beside qwen3:14b only if mxbai's 1100
+// MiB count once.
+func TestLoadingModelNotCountedTwice(t *testing.T) {
+	r := newRig(t, 24000, "qwen3:14b")
+	r.fake.mu.Lock()
+	r.fake.hidden["mxbai-embed-large:latest"] = true
+	hold := make(chan struct{})
+	r.fake.block["mxbai-embed-large:latest"] = hold
+	r.fake.mu.Unlock()
+
+	done := make(chan int, 1)
+	go func() {
+		code, _ := r.post(t, "/api/embed", `{"model":"mxbai-embed-large","input":"hi"}`)
+		done <- code
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for r.fake.totalMiB() != 14400+1100 {
+		if time.Now().After(deadline) {
+			t.Fatal("mxbai never loaded")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	st := r.b.Status()
+	used := map[string]int{}
+	for _, s := range st.Services {
+		used[s.Name] = s.UsedMiB
+	}
+	if st.GPU.ForeignMiB != 0 || used["ollama/mxbai-embed-large"] != 1100 {
+		t.Errorf("while loading: foreign %d, mxbai used %d; want 0 and 1100", st.GPU.ForeignMiB, used["ollama/mxbai-embed-large"])
+	}
+
+	if code, body := r.post(t, "/api/generate", `{"model":"llama3:8b","prompt":"hi"}`); code != http.StatusOK {
+		t.Fatalf("llama3:8b: %d %s", code, body)
+	}
+	if _, _, unloaded := r.fake.state(); len(unloaded) != 0 {
+		t.Errorf("unloaded %v: mxbai's VRAM was counted twice", unloaded)
+	}
+	close(hold)
+	if code := <-done; code != http.StatusOK {
+		t.Errorf("mxbai: %d", code)
+	}
+
+	// Once /api/ps lists it, size_vram takes over.
+	r.fake.mu.Lock()
+	delete(r.fake.hidden, "mxbai-embed-large:latest")
+	r.fake.mu.Unlock()
+	if _, err := r.tr.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if st := r.b.Status(); st.GPU.ForeignMiB != 0 {
+		t.Errorf("after listing: foreign %d", st.GPU.ForeignMiB)
+	}
+}
+
+func TestAttributeLoadingModel(t *testing.T) {
+	tr := &Tracker{svc: &config.Service{Name: "ollama"}, loaded: Loaded{Models: map[string]int{"a": 1000}},
+		expected: map[string]expectedAt{}, kick: make(chan struct{}, 1)}
+	// Before the start: the server (mapped to the service unit) holds a
+	// (1000) plus 300 overhead; 200 foreign elsewhere.
+	got := tr.Attribute(sched.VRAMSnapshot{TotalMiB: 24000, ForeignMiB: 200, UsedMiB: map[string]int{"ollama": 1300}})
+	if got.UsedMiB["ollama"] != 300 || got.ForeignMiB != 200 {
+		t.Fatalf("before: %+v", got)
+	}
+	tr.started("b")
+	// b's runner allocates 2500 (on the service unit) and foreign grows by 100
+	// more: all 2600 of growth since the start goes to b, taken from the
+	// service unit first (which keeps 200 of its 300 overhead in the books).
+	got = tr.Attribute(sched.VRAMSnapshot{TotalMiB: 24000, ForeignMiB: 300, UsedMiB: map[string]int{"ollama": 3800}})
+	if got.UsedMiB["ollama/b"] != 2600 || got.UsedMiB["ollama"] != 200 || got.ForeignMiB != 300 || got.UsedMiB["ollama/a"] != 1000 {
+		t.Errorf("loading: %+v", got)
+	}
+	// Listed: b gets its size_vram and the rest returns to the service unit.
+	tr.mu.Lock()
+	tr.loaded = Loaded{Models: map[string]int{"a": 1000, "b": 2200}}
+	delete(tr.expected, "b")
+	tr.mu.Unlock()
+	got = tr.Attribute(sched.VRAMSnapshot{TotalMiB: 24000, ForeignMiB: 200, UsedMiB: map[string]int{"ollama": 3800}})
+	if got.UsedMiB["ollama/b"] != 2200 || got.UsedMiB["ollama"] != 600 || got.ForeignMiB != 200 {
+		t.Errorf("listed: %+v", got)
 	}
 }
 

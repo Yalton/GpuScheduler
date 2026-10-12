@@ -29,6 +29,14 @@ type ModelResolver interface {
 	Model(r *http.Request) string
 }
 
+// ModelLookup is optionally implemented by a ModelResolver that can tell that
+// a request names a model the server does not have (unknown). Such a request
+// goes to the service unit as a light request: no reservation, so the server
+// can answer 404 at once (gpusched-741).
+type ModelLookup interface {
+	Lookup(r *http.Request) (model string, unknown bool)
+}
+
 // Option configures a Handler.
 type Option func(*Handler)
 
@@ -80,7 +88,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		req.Light = h.light(r)
 	}
 	if h.models != nil && !req.Upgrade {
-		req.Model = h.models.Model(r)
+		if l, ok := h.models.(ModelLookup); ok {
+			var unknown bool
+			req.Model, unknown = l.Lookup(r)
+			req.Light = req.Light || unknown
+		} else {
+			req.Model = h.models.Model(r)
+		}
 	}
 
 	t, err := h.sched.Admit(r.Context(), req)

@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -23,6 +24,17 @@ import (
 // client sending arbitrary model names cannot grow the scheduler without
 // bound. Past the cap, unknown models go to the service unit.
 const DefaultMaxUnits = 256
+
+// EstimateMiB is the first peak estimate of a model that has never been
+// loaded, from its file size in /api/tags: the weights plus 20%, plus 1 GiB
+// for the context (gpusched-wxt). It is replaced by the model's size_vram as
+// soon as /api/ps lists it.
+func EstimateMiB(fileBytes int64) int {
+	if fileBytes <= 0 {
+		return 0
+	}
+	return int((fileBytes*6/5+(1<<20)-1)>>20) + 1024
+}
 
 // Units is what a Tracker needs from the scheduler. *sched.Broker implements
 // it.
@@ -55,6 +67,23 @@ type Options struct {
 	// OnPoll is called after each successful probe, e.g. to call
 	// Broker.Refresh so new sizes re-evaluate the queue.
 	OnPoll func(Loaded)
+	// OnUnit is called when a model unit is added at run time, with its unit
+	// name and a first peak estimate in MiB from models.tags (0 if none), so
+	// the caller can seed its learned peak before the request is admitted
+	// (gpusched-wxt). It is called before the unit resolves for any request,
+	// without the Tracker's lock held.
+	OnUnit func(unit string, estimateMiB int)
+	// TagsRefresh is the least time between two fetches of models.tags
+	// (default 2s). A request for a model missing from the list waits for
+	// the next allowed fetch, so a model pulled a moment ago is not mistaken
+	// for a typo.
+	TagsRefresh time.Duration
+	// FastPoll is the probe interval while a started model is not listed yet
+	// (default 1s, never above models.loaded.probe.interval).
+	FastPoll time.Duration
+	// MinPollGap is the least time between two probes asked for by PollSoon
+	// or a start (default 250ms).
+	MinPollGap time.Duration
 }
 
 // Tracker runs model mode for one service with a models block.
@@ -66,10 +95,27 @@ type Tracker struct {
 
 	mu       sync.Mutex
 	units    Units
-	known    map[string]bool      // model names that have a unit
-	added    int                  // units added at run time
-	expected map[string]time.Time // started, not yet seen in the probe
+	known    map[string]bool       // model names that have a unit
+	added    int                   // units added at run time
+	expected map[string]expectedAt // started, not yet seen in the probe
 	loaded   Loaded
+	// rest is the server VRAM that the last Attribute could not give to a
+	// listed model (left on the service unit or in foreign). A start records
+	// it, so that growth past it while the model loads is the model's
+	// (gpusched-3ab).
+	rest   int
+	tags   map[string]int64 // installed models (models.tags) -> file bytes
+	tagsAt time.Time        // when tags was fetched
+
+	addMu  sync.Mutex    // one unit added at a time; see ensure
+	tagsMu sync.Mutex    // one models.tags fetch at a time; taken before mu
+	kick   chan struct{} // PollSoon
+}
+
+// expectedAt is a model that was started and is not listed by the probe yet.
+type expectedAt struct {
+	at   time.Time
+	base int // Tracker.rest at the start
 }
 
 // New builds a Tracker for svc, which must have a models block. Units for the
@@ -83,7 +129,7 @@ func New(svc *config.Service, opt Options) (*Tracker, error) {
 	if err != nil {
 		return nil, fmt.Errorf("service %s: %w", svc.Name, err)
 	}
-	t := &Tracker{svc: svc, ex: ex, known: map[string]bool{}, expected: map[string]time.Time{}}
+	t := &Tracker{svc: svc, ex: ex, known: map[string]bool{}, expected: map[string]expectedAt{}, kick: make(chan struct{}, 1)}
 	if l := svc.Models.Loaded; l != nil {
 		q, err := gojq.Parse(l.Probe.Expr)
 		if err != nil {
@@ -105,6 +151,15 @@ func New(svc *config.Service, opt Options) (*Tracker, error) {
 	}
 	if opt.ReleasePoll <= 0 {
 		opt.ReleasePoll = 500 * time.Millisecond
+	}
+	if opt.TagsRefresh <= 0 {
+		opt.TagsRefresh = 2 * time.Second
+	}
+	if opt.FastPoll <= 0 {
+		opt.FastPoll = time.Second
+	}
+	if opt.MinPollGap <= 0 {
+		opt.MinPollGap = 250 * time.Millisecond
 	}
 	if opt.StartGrace <= 0 {
 		opt.StartGrace = config.DefaultStartTimeout
@@ -147,29 +202,161 @@ func (t *Tracker) Attach(u Units) {
 // unit is, adding a unit for a model seen for the first time. "" means the
 // service unit.
 func (t *Tracker) Model(r *http.Request) string {
+	m, _ := t.Lookup(r)
+	return m
+}
+
+// Lookup implements proxy.ModelLookup: Model, and whether r names a model
+// the server does not have. Such a model (a typo, or one not pulled) gets no
+// unit; the request goes to the service unit with no reservation, and the
+// server answers 404 at once instead of after the GPU was cleared for it
+// (gpusched-741). Without models.tags every model counts as installed.
+func (t *Tracker) Lookup(r *http.Request) (model string, unknown bool) {
 	name := t.ex.Model(r)
 	if name == "" {
-		return ""
+		return "", false
 	}
-	return t.ensure(name)
+	if !t.installed(r.Context(), name) {
+		t.opt.Log.Info("model not installed: passing the request through unreserved", "model", name)
+		return "", true
+	}
+	return t.ensure(name), false
+}
+
+// installed reports whether name is loaded now or is in models.tags. A model
+// in models.vram_mib is checked too: it may have been removed from the server
+// (muse-glimmer on mlbox). The list is cached; a miss fetches it again, at
+// most once per TagsRefresh (waiting for that if needed). If the list cannot
+// be fetched, the model counts as installed, which is the behaviour without
+// models.tags.
+func (t *Tracker) installed(ctx context.Context, name string) bool {
+	if t.svc.Models.Tags == "" {
+		return true
+	}
+	arrived := time.Now()
+	t.mu.Lock()
+	_, loaded := t.loaded.Models[t.resolveLocked(name)]
+	ok := loaded || t.taggedLocked(name) != ""
+	t.mu.Unlock()
+	if ok {
+		return true
+	}
+
+	t.tagsMu.Lock()
+	defer t.tagsMu.Unlock()
+	t.mu.Lock()
+	ok, at := t.taggedLocked(name) != "", t.tagsAt
+	t.mu.Unlock()
+	if ok {
+		return true
+	}
+	if at.After(arrived) {
+		return false // fetched after this request arrived, by a concurrent miss
+	}
+	if wait := time.Until(at.Add(t.opt.TagsRefresh)); wait > 0 {
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return false // the client left; nothing to schedule
+		case <-timer.C:
+		}
+	}
+	tags, err := t.fetchTags(ctx)
+	if err != nil {
+		t.opt.Log.Warn("models.tags failed: treating the model as installed", "model", name, "err", err)
+		return true
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.tags, t.tagsAt = tags, time.Now()
+	return t.taggedLocked(name) != ""
+}
+
+// taggedLocked returns the spelling of name in the cached models.tags list,
+// or "".
+func (t *Tracker) taggedLocked(name string) string {
+	if _, ok := t.tags[name]; ok {
+		return name
+	}
+	if alt := toggleLatest(name); alt != "" {
+		if _, ok := t.tags[alt]; ok {
+			return alt
+		}
+	}
+	return ""
+}
+
+// fetchTags reads models.tags: {"models":[{"name","model","size"}]}.
+func (t *Tracker) fetchTags(ctx context.Context) (map[string]int64, error) {
+	body, err := t.get(ctx, t.svc.Models.Tags)
+	if err != nil {
+		return nil, err
+	}
+	var list struct {
+		Models []struct {
+			Name  string `json:"name"`
+			Model string `json:"model"`
+			Size  int64  `json:"size"`
+		} `json:"models"`
+	}
+	if err := json.Unmarshal(body, &list); err != nil {
+		return nil, fmt.Errorf("models.tags: %w", err)
+	}
+	out := make(map[string]int64, 2*len(list.Models))
+	for _, m := range list.Models {
+		for _, n := range []string{m.Name, m.Model} {
+			if n != "" {
+				out[n] = m.Size
+			}
+		}
+	}
+	return out, nil
 }
 
 // ensure returns the unit spelling of name, adding a unit if there is none
-// and the cap allows. Lock order: t.mu, then the broker's.
+// and the cap allows. It is safe for concurrent use.
 func (t *Tracker) ensure(name string) string {
 	t.mu.Lock()
-	defer t.mu.Unlock()
-	if m := t.resolveLocked(name); m != "" {
+	m := t.resolveLocked(name)
+	t.mu.Unlock()
+	if m != "" {
 		return m
 	}
-	if t.units == nil || t.added >= t.opt.MaxUnits {
+
+	// Adding a unit calls the broker (AddUnit, and SetLearnedPeak through
+	// OnUnit), which may read the VRAM view and so Attribute: do it without
+	// t.mu, but under addMu so the unit is known, and its estimate set, before
+	// any other request for the model resolves to it. Lock order: addMu, the
+	// broker's, t.mu.
+	t.addMu.Lock()
+	defer t.addMu.Unlock()
+	t.mu.Lock()
+	if m := t.resolveLocked(name); m != "" {
+		t.mu.Unlock()
+		return m
+	}
+	units := t.units
+	if units == nil || t.added >= t.opt.MaxUnits {
+		t.mu.Unlock()
 		return name // no unit: the scheduler falls back to the service unit
 	}
-	u := sched.ModelUnit(t.svc, name)
-	t.units.AddUnit(u, t.Control(name))
-	t.known[name] = true
 	t.added++
-	t.opt.Log.Info("model unit added", "model", name)
+	est := 0
+	if tag := t.taggedLocked(name); tag != "" {
+		est = EstimateMiB(t.tags[tag])
+	}
+	t.mu.Unlock()
+
+	u := sched.ModelUnit(t.svc, name)
+	units.AddUnit(u, t.Control(name))
+	if t.opt.OnUnit != nil {
+		t.opt.OnUnit(u.Name, est)
+	}
+	t.mu.Lock()
+	t.known[name] = true
+	t.mu.Unlock()
+	t.opt.Log.Info("model unit added", "model", name, "estimate_mib", est)
 	return name
 }
 
@@ -241,7 +428,7 @@ func (t *Tracker) Poll(ctx context.Context) (Loaded, error) {
 		case present[m]:
 			delete(t.expected, m)
 			running = append(running, m)
-		case now.Sub(t.expected[m]) < t.opt.StartGrace:
+		case now.Sub(t.expected[m].at) < t.opt.StartGrace:
 		default:
 			delete(t.expected, m)
 			stopped = append(stopped, m)
@@ -263,8 +450,9 @@ func (t *Tracker) Poll(ctx context.Context) (Loaded, error) {
 	return copyLoaded(l), nil
 }
 
-// Run polls every models.loaded.probe.interval until ctx ends. Without a
-// loaded probe it returns at once.
+// Run polls every models.loaded.probe.interval until ctx ends, every
+// FastPoll while a started model is not listed yet, and soon after PollSoon
+// (gpusched-3ab). Without a loaded probe it returns at once.
 func (t *Tracker) Run(ctx context.Context) {
 	if t.probe == nil {
 		return
@@ -273,44 +461,85 @@ func (t *Tracker) Run(ctx context.Context) {
 	if iv := t.svc.Models.Loaded.Probe.Interval; iv != nil && iv.Duration > 0 {
 		every = iv.Duration
 	}
-	tick := time.NewTicker(every)
-	defer tick.Stop()
 	for {
+		last := time.Now()
 		if _, err := t.Poll(ctx); err != nil && ctx.Err() == nil {
 			t.opt.Log.Warn("models probe failed", "err", err)
 		}
+		wait := every
+		if t.loading() {
+			wait = min(every, t.opt.FastPoll)
+		}
+		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return
-		case <-tick.C:
+		case <-timer.C:
+		case <-t.kick:
+			timer.Stop()
+			// Debounce: a burst of kicks makes one probe.
+			if d := time.Until(last.Add(t.opt.MinPollGap)); d > 0 {
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(d):
+				}
+			}
 		}
 	}
+}
+
+// PollSoon asks Run to probe now (debounced by MinPollGap): a model request
+// just finished, so the model it loaded is listed by now (gpusched-3ab).
+func (t *Tracker) PollSoon() {
+	select {
+	case t.kick <- struct{}{}:
+	default:
+	}
+}
+
+// loading reports whether a started model is not listed yet.
+func (t *Tracker) loading() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return len(t.expected) > 0
+}
+
+// get fetches an upstream path and returns the body of a 200 reply.
+func (t *Tracker) get(ctx context.Context, path string) ([]byte, error) {
+	target := strings.TrimRight(t.svc.Upstream, "/") + path
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := t.opt.Client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, MaxBodyBytes))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("GET %s: status %d", target, resp.StatusCode)
+	}
+	return body, nil
 }
 
 // read fetches the probe and returns the model names (the configured expr)
 // and size_vram in MiB by name (Ollama's /api/ps shape:
 // {"models":[{"name","model","size_vram"}]}; absent sizes are 0).
 func (t *Tracker) read(ctx context.Context) ([]string, map[string]int, error) {
-	target := strings.TrimRight(t.svc.Upstream, "/") + t.svc.Models.Loaded.Probe.Path
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	path := t.svc.Models.Loaded.Probe.Path
+	body, err := t.get(ctx, path)
 	if err != nil {
 		return nil, nil, err
-	}
-	resp, err := t.opt.Client.Do(req)
-	if err != nil {
-		return nil, nil, err
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, MaxBodyBytes))
-	if err != nil {
-		return nil, nil, err
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, nil, fmt.Errorf("GET %s: status %d", target, resp.StatusCode)
 	}
 	var v any
 	if err := json.Unmarshal(body, &v); err != nil {
-		return nil, nil, fmt.Errorf("GET %s: %w", target, err)
+		return nil, nil, fmt.Errorf("GET %s: %w", path, err)
 	}
 	var names []string
 	iter := t.probe.Run(v)
@@ -360,19 +589,29 @@ func (t *Tracker) read(ctx context.Context) ([]string, map[string]int, error) {
 }
 
 // Attribute merges the latest probe reading into a VRAM snapshot for
-// sched.VRAMView (this is how bead .8 must wire it; see gpusched-nqb).
+// sched.VRAMView (internal/app's view).
 //
 // Each loaded model's unit gets its size_vram, replacing anything NVML
 // attribution gave it. The server process holds that same memory, and NVML
-// has it either under the service unit (if attribution maps the server to
-// the service) or, as today for driver none, in foreign. So the models' total
-// is taken back first from the service unit and the rest from foreign, each
-// clamped at 0, so nothing is counted twice. What remains on the service unit
-// or in foreign is the server's own overhead (CUDA context) and is correct
-// there. The input snapshot is not modified.
+// has it either under the service unit (when lifecycle.container or .unit
+// maps the server to the service, gpusched-nqb) or, without that hint, in
+// foreign. So the models' total is taken back first from the service unit
+// and the rest from foreign, each clamped at 0, so nothing is counted twice.
+// What remains on the service unit or in foreign is the server's own overhead
+// (CUDA contexts, about 450 MiB per runner on mlbox) and is correct there.
+//
+// A model that was started but is not listed yet is loading: whatever the
+// server's remainder has grown by since its start is moved to its unit, so
+// it is not counted both as foreign (or the service's) and in the model's
+// reservation until the next probe (gpusched-3ab). With several loading, the
+// most recently started takes the growth since its own start first.
+//
+// The input snapshot is not modified.
 func (t *Tracker) Attribute(s sched.VRAMSnapshot) sched.VRAMSnapshot {
-	l := t.Loaded()
-	out := sched.VRAMSnapshot{TotalMiB: s.TotalMiB, ForeignMiB: s.ForeignMiB, UsedMiB: make(map[string]int, len(s.UsedMiB)+len(l.Models))}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	l := t.loaded
+	out := sched.VRAMSnapshot{TotalMiB: s.TotalMiB, ForeignMiB: s.ForeignMiB, UsedMiB: make(map[string]int, len(s.UsedMiB)+len(l.Models)+len(t.expected))}
 	for k, v := range s.UsedMiB {
 		out.UsedMiB[k] = v
 	}
@@ -382,20 +621,47 @@ func (t *Tracker) Attribute(s sched.VRAMSnapshot) sched.VRAMSnapshot {
 		total += mib - min(out.UsedMiB[key], mib) // NVML may already have some on the unit
 		out.UsedMiB[key] = mib
 	}
-	if total <= 0 {
-		return out
+	take := func(n int) {
+		d := min(n, out.UsedMiB[t.svc.Name])
+		out.UsedMiB[t.svc.Name] -= d
+		out.ForeignMiB -= min(n-d, out.ForeignMiB)
 	}
-	d := min(total, out.UsedMiB[t.svc.Name])
-	out.UsedMiB[t.svc.Name] -= d
-	total -= d
-	out.ForeignMiB -= min(total, out.ForeignMiB)
+	if total > 0 {
+		take(total)
+	}
+
+	rest := out.UsedMiB[t.svc.Name] + out.ForeignMiB
+	t.rest = rest
+	type loading struct {
+		model string
+		e     expectedAt
+	}
+	var ls []loading
+	for m, e := range t.expected {
+		if _, listed := l.Models[m]; !listed {
+			ls = append(ls, loading{m, e})
+		}
+	}
+	sort.Slice(ls, func(i, j int) bool { return ls[i].e.at.After(ls[j].e.at) })
+	for _, x := range ls {
+		grown := rest - x.e.base
+		if grown <= 0 {
+			continue
+		}
+		take(grown)
+		rest -= grown
+		out.UsedMiB[sched.UnitKey(t.svc.Name, x.model)] += grown
+	}
 	return out
 }
 
+// started records a model start (a cold load is about to begin) and asks Run
+// to probe right away and then every FastPoll until the model is listed.
 func (t *Tracker) started(model string) {
 	t.mu.Lock()
-	t.expected[model] = time.Now()
+	t.expected[model] = expectedAt{at: time.Now(), base: t.rest}
 	t.mu.Unlock()
+	t.PollSoon()
 }
 
 // gone polls the probe until model is no longer listed.

@@ -72,6 +72,7 @@ type App struct {
 	controls map[string]*control        // by service
 	metrics  *metrics
 	jobs     *jobQueue
+	seeds    peakSeeds
 
 	busyUnits int // units busy now; guarded by the broker's lock (hooks)
 	closeOnce sync.Once
@@ -103,6 +104,7 @@ func New(cfg *config.Config, deps Deps) (*App, error) {
 		trackers: map[string]*models.Tracker{},
 		controls: map[string]*control{},
 		services: map[string]http.Handler{},
+		seeds:    peakSeeds{size: map[string]int{}, estimate: map[string]int{}},
 	}
 	a.ctx, a.cancel = context.WithCancel(context.Background())
 	a.jobs = newJobQueue()
@@ -115,10 +117,15 @@ func New(cfg *config.Config, deps Deps) (*App, error) {
 		if svc.Models == nil {
 			continue
 		}
-		tr, err := models.New(svc, models.Options{Log: a.log, OnPoll: func(models.Loaded) {
-			a.view.remerge()
-			a.broker.Refresh()
-		}})
+		tr, err := models.New(svc, models.Options{
+			Log: a.log,
+			OnPoll: func(l models.Loaded) {
+				a.seedLoaded(name, l)
+				a.view.remerge()
+				a.broker.Refresh()
+			},
+			OnUnit: a.seedEstimate,
+		})
 		if err != nil {
 			a.cancel()
 			return nil, err
@@ -167,7 +174,7 @@ func New(cfg *config.Config, deps Deps) (*App, error) {
 		StatePath: cfg.StateFile,
 		OnPeak: func(unit string, mib int) {
 			a.log.Info("learned peak", "unit", unit, "peak_mib", mib)
-			a.broker.SetLearnedPeak(unit, mib)
+			a.seedPeak(unit, mib)
 		},
 		Logf: func(format string, args ...any) { a.log.Warn(fmt.Sprintf(format, args...)) },
 	})
@@ -183,10 +190,12 @@ func New(cfg *config.Config, deps Deps) (*App, error) {
 	a.adminH = admin.New(admin.Options{Scheduler: a.broker, Unloader: a.broker, Metrics: a.metrics.handler()})
 	for _, name := range cfg.ServiceNames() {
 		var opts []proxy.Option
+		var s sched.Scheduler = a.broker
 		if tr := a.trackers[name]; tr != nil {
 			opts = append(opts, proxy.WithModels(tr))
+			s = pollOnRelease{Scheduler: a.broker, tr: tr}
 		}
-		a.services[name] = proxy.New(cfg.Services[name], a.broker, a.log, opts...)
+		a.services[name] = proxy.New(cfg.Services[name], s, a.log, opts...)
 	}
 	return a, nil
 }
@@ -333,11 +342,85 @@ func (a *App) reconcile() {
 			a.poller.SetLoaded(s.Name, false)
 		}
 		if s.LearnedMiB == 0 {
-			if p := a.learner.Peak(s.Name); p > 0 {
-				a.broker.SetLearnedPeak(s.Name, p)
-			}
+			a.seedPeak(s.Name, a.learner.Peak(s.Name)) // units added since the state file was read
 		}
 	}
+}
+
+// peakSeeds are what a unit's learned peak starts from before footprint
+// learning has seen a job of it (gpusched-wxt): the largest size_vram that
+// /api/ps reported for a model unit, and the first estimate (models.tags file
+// size) of a model never loaded.
+type peakSeeds struct {
+	mu       sync.Mutex
+	size     map[string]int // by unit
+	estimate map[string]int // by unit
+}
+
+// seedPeak sets unit's learned peak in the broker to max(learned, the
+// largest size_vram seen), where learned is the learner's peak, or, if both
+// are 0, to the estimate. The estimate is only a first guess: it gives way to
+// measurements even if it was higher. seeds.mu is held across the broker call
+// so that concurrent seeds of one unit land in order (lock order: tracker,
+// seeds, broker).
+func (a *App) seedPeak(unit string, learned int) {
+	a.seeds.mu.Lock()
+	defer a.seeds.mu.Unlock()
+	v := max(learned, a.seeds.size[unit])
+	if v == 0 {
+		v = a.seeds.estimate[unit]
+	}
+	if v > 0 {
+		a.broker.SetLearnedPeak(unit, v)
+	}
+}
+
+// seedEstimate is models.Options.OnUnit: a model unit was just added.
+func (a *App) seedEstimate(unit string, estimateMiB int) {
+	if estimateMiB > 0 {
+		a.seeds.mu.Lock()
+		a.seeds.estimate[unit] = estimateMiB
+		a.seeds.mu.Unlock()
+	}
+	a.seedPeak(unit, a.learner.Peak(unit))
+}
+
+// seedLoaded raises the seed of each model in a /api/ps reading to its
+// size_vram.
+func (a *App) seedLoaded(service string, l models.Loaded) {
+	for m, mib := range l.Models {
+		unit := sched.UnitKey(service, m)
+		a.seeds.mu.Lock()
+		raised := mib > a.seeds.size[unit]
+		if raised {
+			a.seeds.size[unit] = mib
+		}
+		a.seeds.mu.Unlock()
+		if raised {
+			a.seedPeak(unit, a.learner.Peak(unit))
+		}
+	}
+}
+
+// pollOnRelease is the scheduler a models service's proxy uses: when a model
+// request ends, its tracker probes /api/ps at once instead of up to an
+// interval later, so a model the request loaded gets its size_vram (and
+// leaves the loading state) right away (gpusched-3ab).
+type pollOnRelease struct {
+	sched.Scheduler
+	tr *models.Tracker
+}
+
+func (p pollOnRelease) Admit(ctx context.Context, req sched.Request) (sched.Ticket, error) {
+	t, err := p.Scheduler.Admit(ctx, req)
+	if err == nil && req.Model != "" {
+		release := t.Release
+		t.Release = func() {
+			release()
+			p.tr.PollSoon()
+		}
+	}
+	return t, err
 }
 
 func unitStateMap(st sched.Status) map[string]string {

@@ -137,6 +137,49 @@ func TestService(t *testing.T) {
 	}
 }
 
+// A driver-none service with a container or unit hint owns that container's
+// or unit's processes (gpusched-nqb); without a hint it owns nothing.
+func TestNoneHint(t *testing.T) {
+	cfg, err := config.Parse([]byte(`
+services:
+  ollama:
+    listen: ":11434"
+    upstream: "http://ollama-ollama-1:11434"
+    lifecycle: { driver: none, container: advbot-oracle }
+  sysvllm:
+    listen: ":9100"
+    upstream: "http://127.0.0.1:9101"
+    lifecycle: { driver: none, unit: speaker.service }
+  vllm:
+    listen: ":9200"
+    upstream: "http://127.0.0.1:9201"
+    lifecycle: { driver: none }
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := New(cfg, Options{ProcRoot: "testdata/proc", Docker: &fakeLister{list: testContainers()}, MinRefresh: time.Hour})
+	smp := gpu.Sample{
+		Memory: gpu.Memory{TotalMiB: 24564, UsedMiB: 20000},
+		Processes: []gpu.Process{
+			{PID: 1007, UsedMiB: 14154}, // container advbot-oracle: ollama's runner
+			{PID: 1004, UsedMiB: 1500},  // system unit speaker.service
+			{PID: 1003, UsedMiB: 1000},  // the user unit of the same name: foreign
+			{PID: 1001, UsedMiB: 3000},  // whisper-api: no service here, foreign
+		},
+	}
+	a := r.Attribute(context.Background(), smp)
+	if a.Err != nil {
+		t.Fatal(a.Err)
+	}
+	if want := map[string]int{"ollama": 14154, "sysvllm": 1500}; !reflect.DeepEqual(a.ServiceMiB, want) {
+		t.Errorf("ServiceMiB %v, want %v", a.ServiceMiB, want)
+	}
+	if a.UnmappedMiB != 4000 || a.ForeignMiB != 4000+346 {
+		t.Errorf("unmapped %d foreign %d", a.UnmappedMiB, a.ForeignMiB)
+	}
+}
+
 func TestDockerCache(t *testing.T) {
 	r, fl := newTestResolver(t)
 	now := time.Unix(1000, 0)
