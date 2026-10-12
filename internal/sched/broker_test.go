@@ -132,6 +132,10 @@ type brokerEnv struct {
 }
 
 func newBrokerEnv(t *testing.T, mod func(*UnitConfig)) *brokerEnv {
+	return newBrokerEnvHooks(t, mod, Hooks{})
+}
+
+func newBrokerEnvHooks(t *testing.T, mod func(*UnitConfig), hooks Hooks) *brokerEnv {
 	e := &brokerEnv{clock: &fakeClock{now: t0}, view: &fakeView{used: map[string]int{}}, ctl: map[string]*fakeControl{}}
 	controls := map[string]Control{}
 	units := testUnits(mod)
@@ -140,7 +144,7 @@ func newBrokerEnv(t *testing.T, mod func(*UnitConfig)) *brokerEnv {
 		e.ctl[u.Name] = c
 		controls[u.Name] = c
 	}
-	e.b = NewBroker(Options{ReserveMiB: reserveMiB, Units: units, View: e.view, Controls: controls, Clock: e.clock})
+	e.b = NewBroker(Options{ReserveMiB: reserveMiB, Units: units, View: e.view, Controls: controls, Clock: e.clock, Hooks: hooks})
 	t.Cleanup(e.b.Close)
 	return e
 }

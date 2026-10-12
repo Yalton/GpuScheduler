@@ -1,6 +1,7 @@
 package sched
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"sort"
@@ -158,7 +159,18 @@ type Decision struct {
 	Unit      string
 	Rejection *Rejection // for reject
 	Waited    time.Duration
-	Reason    string // for unload: "evict" or "idle"
+	Reason    string // for unload: "evict", "idle" or "manual"
+
+	// The VRAM numbers behind the decision, for logs (0 when not known, e.g.
+	// an admission after a start). For admit and start: NeedMiB is what the
+	// request adds to the reservations and HeadroomMiB the headroom before
+	// it. For an eviction: For is the unit the room is made for, NeedMiB its
+	// need, HeadroomMiB the headroom it lacks it against, and UsedMiB what
+	// the evicted unit holds.
+	NeedMiB     int
+	HeadroomMiB int
+	UsedMiB     int
+	For         string
 }
 
 type unitState struct {
@@ -443,6 +455,41 @@ func (c *Core) SetRunning(now time.Time, unit string, running bool) {
 	}
 }
 
+// Errors from Core.Unload.
+var (
+	ErrUnknownUnit = errors.New("unknown unit")
+	ErrBusy        = errors.New("unit is busy")
+	ErrNotLoaded   = errors.New("unit is starting or unloading")
+)
+
+// Unload asks for a manual unload of a loaded, not busy unit (admin API). It
+// returns nil and decides nothing if the unit is already stopped. Pinned units
+// may be unloaded by hand. The DecideUnload decision comes out of the next
+// Evaluate.
+func (c *Core) Unload(now time.Time, unit string, s VRAMSnapshot) error {
+	u := c.units[unit]
+	switch {
+	case u == nil:
+		return ErrUnknownUnit
+	case u.phase == Stopped:
+		return nil
+	case u.phase != Loaded:
+		return ErrNotLoaded
+	case u.busy(now):
+		return ErrBusy
+	}
+	u.phase = Unloading
+	c.out = append(c.out, Decision{Kind: DecideUnload, Unit: unit, Reason: "manual", UsedMiB: used(u, s)})
+	return nil
+}
+
+// Busy reports whether a unit is busy now: requests in flight, the external
+// busy signal, or within busy.grace after either.
+func (c *Core) Busy(now time.Time, unit string) bool {
+	u := c.units[unit]
+	return u != nil && u.busy(now)
+}
+
 // Phase returns a unit's phase.
 func (c *Core) Phase(unit string) Phase {
 	if u := c.units[unit]; u != nil {
@@ -510,7 +557,7 @@ func (c *Core) Evaluate(now time.Time, s VRAMSnapshot) []Decision {
 		}
 		if !now.Before(lastActive(u).Add(u.cfg.IdleStopAfter)) {
 			u.phase = Unloading
-			c.out = append(c.out, Decision{Kind: DecideUnload, Unit: n, Reason: "idle"})
+			c.out = append(c.out, Decision{Kind: DecideUnload, Unit: n, Reason: "idle", UsedMiB: used(u, s)})
 		}
 	}
 
@@ -544,7 +591,7 @@ func (c *Core) waitEstimate(u *unitState) time.Duration {
 	return time.Second
 }
 
-func (c *Core) admit(q *queued, u *unitState, now time.Time) {
+func (c *Core) admit(q *queued, u *unitState, now time.Time, need, room int) {
 	if !q.upgrade {
 		u.inFlight++
 	}
@@ -553,11 +600,11 @@ func (c *Core) admit(q *queued, u *unitState, now time.Time) {
 	case Stopped:
 		u.phase = Starting
 		u.waiters = append(u.waiters, q)
-		c.out = append(c.out, Decision{Kind: DecideStart, Unit: u.cfg.Name})
+		c.out = append(c.out, Decision{Kind: DecideStart, Unit: u.cfg.Name, NeedMiB: need, HeadroomMiB: room})
 	case Starting:
 		u.waiters = append(u.waiters, q)
 	default:
-		c.out = append(c.out, Decision{Kind: DecideAdmit, ID: q.id, Unit: u.cfg.Name, Waited: now.Sub(q.arrived)})
+		c.out = append(c.out, Decision{Kind: DecideAdmit, ID: q.id, Unit: u.cfg.Name, Waited: now.Sub(q.arrived), NeedMiB: need, HeadroomMiB: room})
 	}
 }
 
@@ -569,7 +616,7 @@ func (c *Core) tryHead(q *queued, u *unitState, now time.Time, s VRAMSnapshot) b
 	}
 	need, room := c.need(u, q, now, s), c.headroom(now, s)
 	if need <= room {
-		c.admit(q, u, now)
+		c.admit(q, u, now, need, room)
 		return true
 	}
 	// Memory already on its way back from unloads in progress.
@@ -598,7 +645,8 @@ func (c *Core) tryHead(q *queued, u *unitState, now time.Time, s VRAMSnapshot) b
 	}
 	for _, o := range cands[:pick] {
 		o.phase = Unloading
-		c.out = append(c.out, Decision{Kind: DecideUnload, Unit: o.cfg.Name, Reason: "evict"})
+		c.out = append(c.out, Decision{Kind: DecideUnload, Unit: o.cfg.Name, Reason: "evict",
+			For: u.cfg.Name, NeedMiB: need, HeadroomMiB: room, UsedMiB: used(o, s)})
 	}
 	return false
 }
@@ -611,7 +659,8 @@ func (c *Core) tryBackfill(q *queued, u *unitState, head *queued, now time.Time,
 	if u.phase == Unloading {
 		return false
 	}
-	if c.need(u, q, now, s) > c.headroom(now, s) {
+	need, room := c.need(u, q, now, s), c.headroom(now, s)
+	if need > room {
 		return false
 	}
 	h := c.units[head.unit]
@@ -634,7 +683,7 @@ func (c *Core) tryBackfill(q *queued, u *unitState, head *queued, now time.Time,
 	if held > c.capacity(s) {
 		return false
 	}
-	c.admit(q, u, now)
+	c.admit(q, u, now, need, room)
 	u.backfilled = true
 	return true
 }

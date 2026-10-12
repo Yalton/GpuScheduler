@@ -16,23 +16,28 @@ import (
 	"syscall"
 	"time"
 
-	"gpusched/internal/admin"
+	"gpusched/internal/app"
 	"gpusched/internal/config"
-	"gpusched/internal/proxy"
-	"gpusched/internal/sched"
+	"gpusched/internal/gpu"
 )
 
 func main() {
 	configPath := flag.String("config", "/etc/gpusched.yaml", "config file")
 	check := flag.Bool("check", false, "validate the config and exit")
 	probe := flag.Bool("probe-gpu", false, "print VRAM per process and its service, then exit")
+	fakeGPU := flag.Int("fake-gpu", 0, "development: use an in-memory GPU with this many MiB and no processes instead of NVML")
+	debug := flag.Bool("debug", false, "log at debug level")
 	flag.Parse()
 	if *probe {
 		runProbe(*configPath)
 		return
 	}
 
-	log := slog.New(slog.NewJSONHandler(os.Stderr, nil))
+	level := slog.LevelInfo
+	if *debug {
+		level = slog.LevelDebug
+	}
+	log := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
 	cfg, err := config.Load(*configPath)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -43,21 +48,48 @@ func main() {
 		return
 	}
 
+	dev, closeGPU, err := openGPU(cfg, *fakeGPU)
+	if err != nil {
+		log.Error("cannot open the GPU", "err", err)
+		os.Exit(1)
+	}
+	defer closeGPU()
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := run(ctx, cfg, log); err != nil {
+	if err := run(ctx, cfg, dev, log); err != nil {
 		log.Error("exit", "err", err)
 		os.Exit(1)
 	}
 }
 
-func run(ctx context.Context, cfg *config.Config, log *slog.Logger) error {
-	s := sched.NewAdmitAll(cfg)
+// openGPU opens NVML for cfg.GPU.Index, or a fake GPU of fakeMiB MiB.
+func openGPU(cfg *config.Config, fakeMiB int) (gpu.GPU, func(), error) {
+	if fakeMiB > 0 {
+		return gpu.NewFake(fakeMiB), func() {}, nil
+	}
+	dev, err := gpu.OpenNVML(cfg.GPU.Index)
+	if err != nil {
+		return nil, nil, fmt.Errorf("NVML init for GPU %d failed: %w (needs the NVIDIA driver's libnvidia-ml.so; in a container run with --gpus all and NVIDIA_DRIVER_CAPABILITIES=utility; for a local run without a GPU use --fake-gpu <MiB>)", cfg.GPU.Index, err)
+	}
+	return dev, func() { dev.Close() }, nil
+}
 
-	servers := []*http.Server{{Addr: cfg.Admin.Listen, Handler: admin.Handler(s)}}
+func run(ctx context.Context, cfg *config.Config, dev gpu.GPU, log *slog.Logger) error {
+	a, err := app.New(cfg, app.Deps{GPU: dev, Log: log})
+	if err != nil {
+		return err
+	}
+	if err := a.Start(); err != nil {
+		a.Close()
+		return err
+	}
+	defer closeWithin(a, 20*time.Second, log)
+
+	servers := []*http.Server{{Addr: cfg.Admin.Listen, Handler: a.AdminHandler()}}
+	handlers := a.ServiceHandlers()
 	for _, name := range cfg.ServiceNames() {
-		svc := cfg.Services[name]
-		servers = append(servers, &http.Server{Addr: svc.Listen, Handler: proxy.New(svc, s, log)})
+		servers = append(servers, &http.Server{Addr: cfg.Services[name].Listen, Handler: handlers[name]})
 	}
 
 	// Bind every listener before serving any, so a port clash fails at once.
@@ -98,4 +130,19 @@ func run(ctx context.Context, cfg *config.Config, log *slog.Logger) error {
 	}
 	wg.Wait()
 	return runErr
+}
+
+// closeWithin closes the app, but does not wait longer than d for starts and
+// unloads in progress.
+func closeWithin(a *app.App, d time.Duration, log *slog.Logger) {
+	done := make(chan struct{})
+	go func() {
+		a.Close()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(d):
+		log.Warn("shutdown: starts or unloads still running; exiting anyway")
+	}
 }

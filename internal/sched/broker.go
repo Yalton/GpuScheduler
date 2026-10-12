@@ -55,6 +55,22 @@ type Options struct {
 	Clock         Clock              // default RealClock
 	UnloadTimeout time.Duration      // default DefaultUnloadTimeout
 	Log           *slog.Logger
+	Hooks         Hooks
+}
+
+// Hooks observe the broker (metrics, footprint learning). Every field is
+// optional. They are called with the broker's lock held, so they must be
+// quick and must not call the Broker.
+type Hooks struct {
+	// Decision sees every decision, including the 404 and 507 answered on
+	// arrival (Kind DecideReject with Unit set to the requested unit).
+	Decision func(d Decision)
+	// Busy sees each unit's busy transitions (requests in flight, the busy
+	// probe, and busy.grace after both).
+	Busy func(unit string, busy bool)
+	// StartDone and UnloadDone see the end of each start and unload.
+	StartDone  func(unit string, err error)
+	UnloadDone func(unit, reason string, err error)
 }
 
 type result struct {
@@ -79,6 +95,8 @@ type Broker struct {
 	wakeAt  time.Time
 	closed  bool
 	wg      sync.WaitGroup
+	busy    map[string]bool         // last busy state reported to Hooks.Busy
+	unloads map[string][]chan error // Unload callers waiting, by unit
 }
 
 var _ Scheduler = (*Broker)(nil)
@@ -99,6 +117,8 @@ func NewBroker(opt Options) *Broker {
 		opt:     opt,
 		units:   map[string]UnitConfig{},
 		waiters: map[uint64]*waiter{},
+		busy:    map[string]bool{},
+		unloads: map[string][]chan error{},
 	}
 	for _, u := range opt.Units {
 		b.units[u.Name] = u
@@ -116,8 +136,11 @@ func (b *Broker) Admit(ctx context.Context, req Request) (Ticket, error) {
 	now := b.opt.Clock.Now()
 	id, rej := b.core.Enqueue(now, b.opt.View.Snapshot(), req)
 	if rej != nil {
+		if h := b.opt.Hooks.Decision; h != nil {
+			h(Decision{Kind: DecideReject, Unit: UnitKey(req.Service, req.Model), Rejection: rej})
+		}
 		b.mu.Unlock()
-		b.opt.Log.Info("rejected", "service", req.Service, "status", rej.Status, "reason", rej.Reason)
+		b.opt.Log.Info("rejected", "service", req.Service, "model", req.Model, "status", rej.Status, "reason", rej.Reason)
 		return Ticket{}, rej
 	}
 	w := &waiter{ch: make(chan result, 1), upgrade: req.Upgrade}
@@ -198,6 +221,32 @@ func (b *Broker) HasUnit(name string) bool {
 	return b.core.HasUnit(name)
 }
 
+// Unload unloads a unit by hand (admin API) and waits until the unload has
+// finished. It fails with ErrUnknownUnit, ErrBusy or ErrNotLoaded (starting),
+// returns nil at once for a stopped unit, and joins an unload already in
+// progress.
+func (b *Broker) Unload(ctx context.Context, unit string) error {
+	b.mu.Lock()
+	snap := b.opt.View.Snapshot()
+	if b.core.Phase(unit) != Unloading { // else join the unload in progress
+		err := b.core.Unload(b.opt.Clock.Now(), unit, snap)
+		if err != nil || b.core.Phase(unit) == Stopped {
+			b.mu.Unlock()
+			return err
+		}
+	}
+	ch := make(chan error, 1)
+	b.unloads[unit] = append(b.unloads[unit], ch)
+	b.evaluateLocked()
+	b.mu.Unlock()
+	select {
+	case err := <-ch:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 // Close stops the timer and waits for start and unload goroutines.
 func (b *Broker) Close() {
 	b.mu.Lock()
@@ -232,14 +281,37 @@ func (b *Broker) evaluateLocked() {
 				w.ch <- result{err: d.Rejection}
 			}
 		case DecideStart:
-			b.opt.Log.Info("start", "unit", d.Unit)
+			b.opt.Log.Info("start", "unit", d.Unit, "need_mib", d.NeedMiB, "headroom_mib", d.HeadroomMiB)
 			b.spawn(func() { b.runStart(d.Unit) })
 		case DecideUnload:
-			b.opt.Log.Info("unload", "unit", d.Unit, "reason", d.Reason)
-			b.spawn(func() { b.runUnload(d.Unit) })
+			b.opt.Log.Info("unload", "unit", d.Unit, "reason", d.Reason, "used_mib", d.UsedMiB,
+				"for", d.For, "need_mib", d.NeedMiB, "headroom_mib", d.HeadroomMiB)
+			b.spawn(func() { b.runUnload(d.Unit, d.Reason) })
+		}
+		if d.Kind == DecideAdmit {
+			b.opt.Log.Info("admit", "unit", d.Unit, "waited_ms", d.Waited.Milliseconds(),
+				"need_mib", d.NeedMiB, "headroom_mib", d.HeadroomMiB)
+		}
+		if h := b.opt.Hooks.Decision; h != nil {
+			h(d)
 		}
 	}
+	b.reportBusyLocked(now)
 	b.rearmLocked(now)
+}
+
+// reportBusyLocked calls Hooks.Busy for every unit whose busy state changed.
+func (b *Broker) reportBusyLocked(now time.Time) {
+	h := b.opt.Hooks.Busy
+	if h == nil {
+		return
+	}
+	for name := range b.units {
+		if busy := b.core.Busy(now, name); busy != b.busy[name] {
+			b.busy[name] = busy
+			h(name, busy)
+		}
+	}
 }
 
 func (b *Broker) spawn(f func()) {
@@ -306,11 +378,18 @@ func (b *Broker) runStart(unit string) {
 	}
 	if err != nil {
 		b.opt.Log.Warn("start failed", "unit", unit, "err", err)
+	} else {
+		b.opt.Log.Info("started", "unit", unit)
 	}
-	b.locked(func(now time.Time) { b.core.StartDone(now, unit, err) })
+	b.locked(func(now time.Time) {
+		b.core.StartDone(now, unit, err)
+		if h := b.opt.Hooks.StartDone; h != nil {
+			h(unit, err)
+		}
+	})
 }
 
-func (b *Broker) runUnload(unit string) {
+func (b *Broker) runUnload(unit, reason string) {
 	ctl, _ := b.control(unit)
 	ctx, cancel := context.WithTimeout(context.Background(), b.opt.UnloadTimeout)
 	defer cancel()
@@ -319,9 +398,20 @@ func (b *Broker) runUnload(unit string) {
 		err = ctl.Unload(ctx)
 	}
 	if err != nil {
-		b.opt.Log.Warn("unload failed", "unit", unit, "err", err)
+		b.opt.Log.Warn("unload failed", "unit", unit, "reason", reason, "err", err)
+	} else {
+		b.opt.Log.Info("unloaded", "unit", unit, "reason", reason, "used_mib", b.opt.View.Snapshot().UsedMiB[unit])
 	}
-	b.locked(func(now time.Time) { b.core.UnloadDone(now, unit, err) })
+	b.locked(func(now time.Time) {
+		b.core.UnloadDone(now, unit, err)
+		if h := b.opt.Hooks.UnloadDone; h != nil {
+			h(unit, reason, err)
+		}
+		for _, ch := range b.unloads[unit] {
+			ch <- err
+		}
+		delete(b.unloads, unit)
+	})
 }
 
 type noControlError string
