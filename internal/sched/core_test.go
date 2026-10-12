@@ -130,7 +130,9 @@ func (s *sim) eval() {
 				continue
 			}
 			s.running[d.ID] = true
-			s.used[d.Unit] = specs[d.Unit].peak // the job allocates its peak
+			// The job allocates its peak, or, if that is above the whole GPU
+			// (peak capped, gpusched-72u.9 and -3rl), runs in what it has.
+			s.used[d.Unit] = min(specs[d.Unit].peak, s.c.peak(s.c.units[d.Unit], s.snap()))
 		case DecideReject:
 			s.rejected[d.ID] = d.Rejection
 		case DecideStart:
@@ -1156,6 +1158,30 @@ func TestPinnedUsageMakesNeverFit507(t *testing.T) {
 			t.Fatalf("queue = %d, want empty", len(s.c.queue))
 		}
 	})
+}
+
+// A pinned unit's VRAM can never be freed, so "the whole GPU" a peak above
+// the capacity waits for is the capacity less what pinned units hold. On
+// mlbox, comfyui (learned 23056, above the capacity) otherwise waited forever
+// next to the pinned ollama unit's 444 MiB (gpusched-3rl).
+func TestPeakAboveCapacityLessPinnedWaitsForWholeGPU(t *testing.T) {
+	units := append(testUnits(nil), UnitConfig{Name: "ollama", VRAMMiB: 600, Pin: true, QueueTimeout: time.Minute})
+	s := newSim(t, units)
+	s.used["ollama"] = 444
+	s.c.SetRunning(s.now, "ollama", true)
+	s.c.SetLearnedPeak("wan", 23500) // above the capacity of 23460
+	s.load("kokoro")
+	s.advance(2 * time.Minute)
+	if p := s.c.peak(s.c.units["wan"], s.snap()); p != capaMiB-444 {
+		t.Fatalf("peak(wan) = %d, want %d", p, capaMiB-444)
+	}
+	// Without the pinned part, wan would need room+evictions it can never get.
+	wan := s.req("wan", config.Batch)
+	if !slices.Equal(s.unloads, []string{"kokoro"}) {
+		t.Fatalf("unloads = %v, want [kokoro]", s.unloads)
+	}
+	s.settle()
+	s.mustAdmitted(wan, true)
 }
 
 // gpusched-3rl: evicting an Ollama model must not 507 the request it makes

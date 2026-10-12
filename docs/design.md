@@ -326,10 +326,16 @@ requests are re-checked on every evaluation and get the same `507` when
 pinned usage grows, instead of blocking the queue until their timeout, but
 only once the condition has held for 5 s (`NeverFitsHold`) with no unload in
 progress; at enqueue the check is immediate. A peak that is only
-above the current `total − reserve_mib − foreign` is capped there: the unit
-waits for the whole GPU, because foreign VRAM moves (other processes come and
-go; without an attribution hint, an Ollama runner's overhead of about 450 MiB
-beyond `size_vram` counts as foreign until the model unloads).
+above the current `total − reserve_mib − foreign − Σ used(pinned services
+other than X)` (each pinned one counted at most at its peak, as above) is
+capped there: the unit waits for the whole GPU, because foreign VRAM moves
+(other processes come and go; without an attribution hint, an Ollama runner's
+overhead of about 450 MiB beyond `size_vram` counts as foreign until the
+model unloads). Pinned usage is subtracted because nothing can free it: with
+the hint, ComfyUI (learned peak above the capacity) otherwise waited forever
+next to the ollama unit's 444 MiB (gpusched-3rl). A unit that is never-fits
+keeps the cap at `total − reserve_mib − foreign`, so it is not admitted while
+its `507` hold runs.
 
 **Idle stop.** An idle service is stopped after `idle_stop_after` even if no
 other service needs the room. This matches Sablier's 30 minutes today. Set it

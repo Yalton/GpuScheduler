@@ -271,15 +271,25 @@ func (c *Core) capacity(s VRAMSnapshot) int { return s.TotalMiB - c.reserveMiB -
 
 func used(u *unitState, s VRAMSnapshot) int { return s.UsedMiB[u.cfg.Name] }
 
-// peak is max(learned, vram_mib), capped at the capacity. A unit with
+// peak is max(learned, vram_mib), capped at the whole GPU. A unit with
 // neither has an unknown peak and is treated as needing the whole GPU, so it
 // runs only with everything else unloaded (design section 6). So is a unit
-// whose peak is above the capacity: foreign VRAM moves (an Ollama runner holds
-// more than /api/ps reports, other processes come and go), so a peak that does
-// not fit right now is not proof that it never will (gpusched-72u.9).
+// whose peak is above the whole GPU: foreign VRAM moves (an Ollama runner
+// holds more than /api/ps reports, other processes come and go), so a peak
+// that does not fit right now is not proof that it never will
+// (gpusched-72u.9).
+//
+// The whole GPU is the capacity less what pinned units hold (pinnedUsed),
+// since nothing can unload them; otherwise a unit capped at the capacity
+// waited forever next to the pinned ollama unit's ~450 MiB server overhead
+// (gpusched-3rl). Not for a unit that neverFits: it waits at the capacity
+// (it cannot be admitted) until the pinned units shrink or it gets 507.
 func (c *Core) peak(u *unitState, s VRAMSnapshot) int {
 	p := max(u.learned, u.cfg.VRAMMiB)
 	capa := c.capacity(s)
+	if pinned := c.pinnedUsed(u, s); u.cfg.VRAMMiB <= s.TotalMiB-c.reserveMiB-pinned {
+		capa -= pinned
+	}
 	if p == 0 || (p > capa && capa > 0) {
 		return capa
 	}
