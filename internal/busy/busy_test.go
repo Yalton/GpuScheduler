@@ -266,3 +266,123 @@ func TestNoGoroutineLeak(t *testing.T) {
 
 	waitFor(t, "goroutines to exit", func() bool { return runtime.NumGoroutine() <= before })
 }
+
+// stalling answers body, after a delay while stall is set (a service busy
+// loading its models for a job, gpusched-j5m).
+type stalling struct {
+	stall atomic.Bool
+	delay time.Duration
+	body  atomic.Value // string
+	hits  atomic.Int64
+}
+
+func (s *stalling) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.hits.Add(1)
+	if s.stall.Load() {
+		select {
+		case <-time.After(s.delay):
+		case <-r.Context().Done():
+			return
+		}
+	}
+	w.Write([]byte(s.body.Load().(string)))
+}
+
+func startStalling(t *testing.T, s *stalling, timeout time.Duration) (*Poller, *rec) {
+	t.Helper()
+	srv := httptest.NewServer(s)
+	t.Cleanup(srv.Close)
+	m := svc(t, srv.URL, "/v1/stats", `.running > 0`)
+	m["svc"].Busy.Probe.Timeout = &config.Duration{Duration: timeout}
+	r := &rec{}
+	p, err := New(context.Background(), m, Options{Notify: r.notify})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Close)
+	return p, r
+}
+
+func TestTimeoutAfterAdmittedRequestIsBusy(t *testing.T) {
+	s := &stalling{delay: time.Second}
+	s.body.Store(`{"running":0}`)
+	p, r := startStalling(t, s, 30*time.Millisecond)
+	p.SetLoaded("svc", true)
+	waitFor(t, "idle polls", func() bool { return s.hits.Load() >= 2 })
+
+	// A job is admitted, and the service stops answering in time.
+	p.Admitted("svc")
+	s.stall.Store(true)
+	waitFor(t, "busy on timeout", func() bool { return len(r.events()) == 1 })
+	if e := r.events()[0]; e != (event{"svc", true}) {
+		t.Fatalf("event = %v, want busy", e)
+	}
+	h := s.hits.Load()
+	waitFor(t, "more timeouts", func() bool { return s.hits.Load() >= h+3 })
+	if ev := r.events(); len(ev) != 1 {
+		t.Fatalf("events while stalled = %v", ev)
+	}
+
+	// It answers again: the job runs, then ends.
+	s.body.Store(`{"running":1}`)
+	s.stall.Store(false)
+	h = s.hits.Load()
+	waitFor(t, "answers", func() bool { return s.hits.Load() >= h+2 })
+	if ev := r.events(); len(ev) != 1 {
+		t.Fatalf("events while running = %v", ev)
+	}
+	s.body.Store(`{"running":0}`)
+	waitFor(t, "idle", func() bool { return len(r.events()) == 2 })
+
+	// Idle answered after the admission: a later timeout keeps idle.
+	s.stall.Store(true)
+	h = s.hits.Load()
+	waitFor(t, "timeouts", func() bool { return s.hits.Load() >= h+3 })
+	if ev := r.events(); len(ev) != 2 {
+		t.Fatalf("timeout with no admission since idle changed state: %v", ev)
+	}
+}
+
+func TestTimeoutWithoutAdmissionKeepsIdle(t *testing.T) {
+	s := &stalling{delay: time.Second}
+	s.body.Store(`{"running":0}`)
+	p, r := startStalling(t, s, 30*time.Millisecond)
+	p.SetLoaded("svc", true)
+	waitFor(t, "idle polls", func() bool { return s.hits.Load() >= 2 })
+	s.stall.Store(true)
+	h := s.hits.Load()
+	waitFor(t, "timeouts", func() bool { return s.hits.Load() >= h+3 })
+	if ev := r.events(); len(ev) != 0 {
+		t.Fatalf("events = %v", ev)
+	}
+}
+
+func TestAdmittedBeforeFirstAnswerFailsBusy(t *testing.T) {
+	// The first job is admitted before any poll has answered, and the service
+	// does not answer in time.
+	s := &stalling{delay: time.Second}
+	s.body.Store(`{"running":0}`)
+	s.stall.Store(true)
+	p, r := startStalling(t, s, 30*time.Millisecond)
+	p.Admitted("svc")
+	p.SetLoaded("svc", true)
+	waitFor(t, "busy", func() bool { return len(r.events()) == 1 && r.events()[0].busy })
+	// Stopping the unit reports idle and forgets the admission.
+	p.SetLoaded("svc", false)
+	p.SetLoaded("svc", true)
+	h := s.hits.Load()
+	waitFor(t, "timeouts", func() bool { return s.hits.Load() >= h+3 })
+	if ev := r.events(); len(ev) != 2 || ev[1].busy {
+		t.Fatalf("events = %v, want busy then idle only", ev)
+	}
+}
+
+func TestProbeTimeoutConfigured(t *testing.T) {
+	// A slow answer within busy.probe.timeout is a normal answer.
+	s := &stalling{delay: 60 * time.Millisecond}
+	s.body.Store(`{"running":1}`)
+	s.stall.Store(true)
+	p, r := startStalling(t, s, 2*time.Second)
+	p.SetLoaded("svc", true)
+	waitFor(t, "busy", func() bool { return len(r.events()) == 1 && r.events()[0].busy })
+}

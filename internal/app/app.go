@@ -152,7 +152,7 @@ func New(cfg *config.Config, deps Deps) (*App, error) {
 		Controls:   ctls,
 		Log:        a.log,
 		Hooks: sched.Hooks{
-			Decision:   a.metrics.decision,
+			Decision:   a.onDecision,
 			Busy:       a.onBusy,
 			StartDone:  a.metrics.startDone,
 			UnloadDone: a.metrics.unloadDone,
@@ -265,6 +265,16 @@ func (a *App) onSample(smp gpu.Sample) {
 	a.broker.Refresh()
 }
 
+// onDecision is the broker's decision hook (called under the broker's lock):
+// metrics, and admissions for the busy probe, so that a probe that cannot
+// answer while a job starts does not make the unit look idle (gpusched-j5m).
+func (a *App) onDecision(d sched.Decision) {
+	a.metrics.decision(d)
+	if d.Kind == sched.DecideAdmit && !d.Light && a.poller != nil {
+		a.poller.Admitted(d.Unit)
+	}
+}
+
 // onBusy is the broker's busy hook (called under the broker's lock): sample
 // fast while anything is busy, and hand job boundaries to the learner off the
 // lock, since the learner may call back into the broker (OnPeak).
@@ -306,7 +316,10 @@ func (a *App) reconcile() {
 	defer cancel()
 	snap := a.view.Snapshot()
 	for _, name := range a.cfg.ServiceNames() {
-		err := a.controls[name].reconcile(ctx, snap.UsedMiB[name], func(running bool) { a.broker.SetRunning(name, running) })
+		err := a.controls[name].reconcile(ctx, snap.UsedMiB[name], func(running, parked bool) {
+			a.broker.SetRunning(name, running)
+			a.broker.SetParked(name, parked)
+		})
 		if err != nil && ctx.Err() == nil {
 			a.log.Warn("reconcile: cannot tell if running", "service", name, "err", err, "holds_mib", snap.UsedMiB[name])
 		}
@@ -315,7 +328,7 @@ func (a *App) reconcile() {
 		switch s.State {
 		case "idle", "busy":
 			a.poller.SetLoaded(s.Name, true)
-		case "stopped":
+		case "stopped", "parked":
 			a.poller.SetLoaded(s.Name, false)
 		}
 		if s.LearnedMiB == 0 {

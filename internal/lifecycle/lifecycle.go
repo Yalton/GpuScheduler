@@ -314,6 +314,24 @@ func (u *Unloader) Unload(ctx context.Context, svc *config.Service) (UnloadResul
 	return u.run(ctx, svc, actions, UnloadData{})
 }
 
+// UnloadFrom runs svc.Unload from index from onwards, like Unload: the rest
+// of the actions after an http action that freed the VRAM but left the
+// service running (gpusched-v4a). The result's Index counts from the start
+// of svc.Unload.
+func (u *Unloader) UnloadFrom(ctx context.Context, svc *config.Service, from int) (UnloadResult, error) {
+	if from <= 0 {
+		return u.Unload(ctx, svc)
+	}
+	if from >= len(svc.Unload) {
+		return UnloadResult{}, fmt.Errorf("service %s: no unload actions after index %d", svc.Name, from-1)
+	}
+	res, err := u.run(ctx, svc, svc.Unload[from:], UnloadData{})
+	if err == nil {
+		res.Index += from
+	}
+	return res, err
+}
+
 // UnloadModel unloads one model of a multi-model service with
 // svc.Models.Unload, templating {{.Model}} into its body.
 func (u *Unloader) UnloadModel(ctx context.Context, svc *config.Service, model string) (UnloadResult, error) {

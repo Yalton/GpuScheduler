@@ -328,6 +328,24 @@ func TestUnloadHTTPThenStop(t *testing.T) {
 	}
 }
 
+func TestUnloadFromRunsRemainingActions(t *testing.T) {
+	hits := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hits++ }))
+	defer srv.Close()
+	svc := svcWith(config.Lifecycle{Driver: "docker", Container: "c"})
+	svc.Upstream = srv.URL
+	svc.Unload = []config.Action{{HTTP: &config.HTTPAction{Path: "/free"}}, {Stop: true}}
+	drv := &fakeDriver{}
+	u := &Unloader{Driver: drv, Release: func(context.Context) error { return nil }}
+	res, err := u.UnloadFrom(context.Background(), svc, 1)
+	if err != nil || res.Kind != "stop" || res.Index != 1 || drv.stops != 1 || hits != 0 {
+		t.Fatalf("res = %+v err=%v stops=%d http=%d", res, err, drv.stops, hits)
+	}
+	if _, err := u.UnloadFrom(context.Background(), svc, 2); err == nil {
+		t.Fatal("want error with no actions left")
+	}
+}
+
 func TestUnloadNothingFrees(t *testing.T) {
 	svc := svcWith(config.Lifecycle{Driver: "docker", Container: "c"})
 	u := &Unloader{Driver: &fakeDriver{}, ReleaseTimeout: 50 * time.Millisecond,

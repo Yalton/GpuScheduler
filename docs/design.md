@@ -130,8 +130,8 @@ services:
     vram_mib: 23500
     priority: batch
     busy:                               # job runs after the HTTP call returns
-      probe: { path: /queue, expr: '(.queue_running + .queue_pending) | length > 0' }
-    unload:                             # cheaper than stopping; stop is the fallback
+      probe: { path: /queue, expr: '(.queue_running + .queue_pending) | length > 0' }   # also interval: 1s, timeout: 5s
+    unload:                             # cheaper than stopping; stop runs later (parked, section 5)
       - { http: { method: POST, path: /free, body: '{"unload_models":true,"free_memory":true}' } }
       - stop
 
@@ -166,7 +166,13 @@ VRAM becomes reclaimable.
   ACE-Step). gpusched polls the endpoint while the service is loaded and
   evaluates a jq expression (gojq) against the JSON response. A1111's
   `/sdapi/v1/progress` works the same way, and also catches jobs started from
-  its web UI.
+  its web UI. Each probe request is bounded by `timeout` (default 5 s). A
+  probe that fails keeps the last answer, except that a request admitted
+  since the last idle answer makes the service busy: ACE-Step's `/v1/stats`
+  stalls for about 40 s while its first job loads the models, and that job
+  must not look idle meanwhile (gpusched-j5m; mlbox sets `timeout: 60s` for
+  it). The probe is paused before a `stop` action, so a deliberate stop logs
+  no probe failure (gpusched-1e1).
 - `busy.grace` (default 60 s): the service still counts as busy for this long
   after its last request. This keeps a web UI user from losing their loaded
   model between two clicks. Grace protects a service only from batch
@@ -277,6 +283,21 @@ foreign until the model unloads).
 other service needs the room. This matches Sablier's 30 minutes today. Set it
 to `0` for services that should stay warm for as long as there is room.
 
+**Parked services** (gpusched-v4a). When an `http` unload action frees the
+VRAM and actions remain after it (ComfyUI: `/free`, then `stop`), the
+service is still running with a CUDA context (526 MiB for ComfyUI). It is
+then parked: for admission it is stopped (a request that needs the GPU
+starts it, which is a no-op start, and reserves `peak − used`), its leftover
+VRAM is its own `used` (not foreign), and passthrough requests reach it. The
+remaining actions run when `idle_stop_after` has passed since its last use
+(so an idle stop of a loaded ComfyUI runs `/free` and then `stop` at once),
+when it is evicted as a candidate like an idle service, or on a manual
+unload. If they fail it stays parked and is retried after 30 s. `/status`
+shows it as `parked`. Reconciliation keeps it parked while the process
+runs and holds at most what it held after the unload plus 512 MiB; if the
+process goes away it is stopped, and if it holds more (loaded outside
+gpusched) it is loaded again.
+
 **Starting a service.** The service is first admitted, with the reservation
 `peak(X)`. Then gpusched starts it and polls `ready` (timeout:
 `start_timeout`, default 180 s). The original request is forwarded once it is
@@ -316,7 +337,8 @@ The plan:
 ## 8. Endpoints and observability
 
 - `GET /status` (on an admin listener, default `127.0.0.1:9400`): GPU totals,
-  each service's state (stopped, starting, loaded-idle, busy, unloading),
+  each service's state (stopped, parked, starting, loaded-idle, busy,
+  unloading),
   used, peak and reserved VRAM, the queue with ages, and recent events.
 - `GET /metrics`: Prometheus metrics: queue length and wait time by service,
   admissions, evictions, cold starts, start failures, and VRAM per service.
