@@ -67,6 +67,7 @@ type sim struct {
 	unloads  []string // every unload decision, in order
 	pendingU map[string]bool
 	light    map[uint64]bool // admitted as light (passthrough)
+	allow507 bool            // request() returns 0 on a 507 instead of failing
 }
 
 func newSim(t *testing.T, units []UnitConfig) *sim {
@@ -182,6 +183,9 @@ func (s *sim) request(r Request) uint64 {
 	unit := r.Service
 	id, rej := s.c.Enqueue(s.now, s.snap(), r)
 	if rej != nil {
+		if rej.Status == http.StatusInsufficientStorage && s.allow507 {
+			return 0 // pinned units hold too much (gpusched-3is)
+		}
 		s.t.Fatalf("enqueue %s: %v", unit, rej)
 	}
 	s.units[id] = unit
@@ -313,7 +317,7 @@ func TestAdmissionTable(t *testing.T) {
 		{name: "no eviction when evicting all idle is not enough", loaded: []loaded{{"kokoro", false}, {"whisper", true}},
 			request: "wan"},
 		{name: "pinned unit is not evicted", pin: "kokoro", loaded: []loaded{{"kokoro", false}, {"whisper", false}},
-			request: "wan"},
+			request: "ace", wantUnloads: []string{"whisper"}},
 		{name: "unit in grace is not evicted for batch", loaded: []loaded{{"kokoro", false}, {"whisper", false}}, graceLeft: true,
 			batch: true, request: "wan"},
 		{name: "interactive evicts a unit in grace, idle units first", loaded: []loaded{{"kokoro", false}, {"whisper", false}}, graceLeft: true,
@@ -769,6 +773,7 @@ func TestNothingBusyIsEvicted(t *testing.T) {
 				u.IdleStopAfter = time.Duration(r.Intn(3)) * 5 * time.Minute
 				u.Pin = r.Intn(8) == 0
 			}))
+			s.allow507 = true
 			for step := 0; step < 300; step++ {
 				switch r.Intn(8) {
 				case 0, 1:
@@ -1008,4 +1013,135 @@ func TestInteractiveEndsGrace(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Retry-After of a 503 is the estimated wait (gpusched-5lk): what the blockers
+// still have to run, plus the mean job times of the requests ahead.
+func TestRetryAfterEstimate(t *testing.T) {
+	const qt = 10 * time.Second
+	// finish runs a job on unit for d and ends it.
+	finish := func(s *sim, unit string, d time.Duration) {
+		id := s.run(unit)
+		s.advance(d)
+		s.done(id)
+	}
+	for _, tc := range []struct {
+		name string
+		run  func(s *sim) // leaves the kokoro requests queued behind a running wan
+		want time.Duration
+	}{
+		{"no history falls back to queue_timeout", func(s *sim) {
+			s.run("wan")
+			s.req("kokoro", config.Interactive)
+		}, qt},
+		{"one blocker mid-job", func(s *sim) {
+			finish(s, "wan", 100*time.Second)
+			s.run("wan")
+			s.advance(30 * time.Second)
+			s.req("kokoro", config.Interactive) // times out 10 s later: wan at 40 s of 100
+		}, 60 * time.Second},
+		{"blocker past its mean waits at least 1s", func(s *sim) {
+			finish(s, "wan", 100*time.Second)
+			s.run("wan")
+			s.advance(150 * time.Second)
+			s.req("kokoro", config.Interactive)
+		}, time.Second},
+		{"requests ahead add their mean job time", func(s *sim) {
+			finish(s, "wan", 100*time.Second)
+			finish(s, "kokoro", 6*time.Second)
+			s.run("wan")
+			s.advance(30 * time.Second)
+			s.req("kokoro", config.Interactive)
+			s.req("kokoro", config.Interactive)
+			s.req("kokoro", config.Interactive) // wan at 40 s: 60 s left, two ahead at 6 s
+		}, 60*time.Second + 12*time.Second},
+		{"capped at ten minutes", func(s *sim) {
+			finish(s, "wan", time.Hour)
+			s.run("wan")
+			s.req("kokoro", config.Interactive)
+		}, MaxRetryAfter},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newSim(t, testUnits(func(u *UnitConfig) {
+				u.Grace, u.IdleStopAfter = 0, 0
+				if u.Name == "kokoro" {
+					u.QueueTimeout = qt
+				}
+			}))
+			tc.run(s)
+			var last uint64 // the request that times out last in line
+			for id, u := range s.units {
+				if u == "kokoro" && !s.isAdmitted(id) && id > last {
+					last = id
+				}
+			}
+			s.advance(qt)
+			r := s.rejected[last]
+			if r == nil || r.Status != http.StatusServiceUnavailable {
+				t.Fatalf("rejection = %+v, want 503", r)
+			}
+			if r.RetryAfter != tc.want {
+				t.Fatalf("RetryAfter = %v, want %v", r.RetryAfter, tc.want)
+			}
+		})
+	}
+}
+
+func TestStatusWaitEstimate(t *testing.T) {
+	s := newSim(t, testUnits(func(u *UnitConfig) { u.Grace = 0 }))
+	id := s.run("wan")
+	s.advance(100 * time.Second)
+	s.done(id)
+	s.run("wan")
+	s.advance(25 * time.Second)
+	for _, svc := range s.c.Status(s.now, s.snap()).Services {
+		if svc.Name == "kokoro" && svc.WaitEstimate != 75*time.Second {
+			t.Fatalf("kokoro wait estimate = %v, want 75s", svc.WaitEstimate)
+		}
+	}
+}
+
+// A request that cannot fit even after every unpinned unit unloads gets 507
+// at once, and a queued one gets it when pinned units grow (gpusched-3is).
+func TestPinnedUsageMakesNeverFit507(t *testing.T) {
+	pin := func(u *UnitConfig) { u.Pin = u.Name == "whisper" }
+	t.Run("at enqueue", func(t *testing.T) {
+		s := newSim(t, testUnits(pin))
+		s.used["whisper"] = 5000
+		s.c.SetRunning(s.now, "whisper", true)
+		// wan needs 23056 and total − reserve is 24052: 24052 − 5000 < 23056.
+		_, rej := s.c.Enqueue(s.now, s.snap(), Request{Service: "wan"})
+		if rej == nil || rej.Status != http.StatusInsufficientStorage {
+			t.Fatalf("rejection = %+v, want 507", rej)
+		}
+		// Without the pinned usage it waits normally.
+		s.used["whisper"] = 0
+		if _, rej := s.c.Enqueue(s.now, s.snap(), Request{Service: "wan"}); rej != nil {
+			t.Fatalf("rejection = %+v, want queued", rej)
+		}
+	})
+	t.Run("pinned unit's own request is not counted against itself", func(t *testing.T) {
+		s := newSim(t, testUnits(pin))
+		s.used["whisper"] = 5460
+		if _, rej := s.c.Enqueue(s.now, s.snap(), Request{Service: "whisper"}); rej != nil {
+			t.Fatalf("rejection = %+v, want queued", rej)
+		}
+	})
+	t.Run("queued request when usage grows", func(t *testing.T) {
+		s := newSim(t, testUnits(pin))
+		s.run("kokoro") // busy: wan has to wait
+		wan := s.req("wan", config.Interactive)
+		s.mustAdmitted(wan, false)
+		if s.rejected[wan] != nil {
+			t.Fatal("rejected too early")
+		}
+		s.used["whisper"] = 5000
+		s.eval()
+		if r := s.rejected[wan]; r == nil || r.Status != http.StatusInsufficientStorage {
+			t.Fatalf("rejection = %+v, want 507", r)
+		}
+		if len(s.c.queue) != 0 {
+			t.Fatalf("queue = %d, want empty", len(s.c.queue))
+		}
+	})
 }

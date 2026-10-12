@@ -262,12 +262,26 @@ If X does not fit:
 - A waiting request holds its client connection open. If it waits longer
   than `queue_timeout`, gpusched answers `503` with `Retry-After` set to its
   wait estimate, and does nothing to the service.
+- Wait estimate (gpusched-5lk): per unit, gpusched keeps the mean of its last
+  8 job durations (admit to release; passthrough and upgraded connections are
+  not jobs). The estimate for a request is the longest remaining time among
+  the jobs running on other unpinned units (mean minus elapsed, at least 1 s),
+  plus the mean job time of each request ahead of it in its class. It is
+  capped at 10 minutes. With no job history for a unit it needs, or nothing
+  to wait for, `Retry-After` falls back to the unit's `queue_timeout`.
+  `/status` shows the estimate for a new interactive request as
+  `wait_estimate_ns` per service (absent when 0 or unknown).
 - Requests to a service that is already loaded and fits are proxied
   straight through. Sending several concurrent requests to one loaded service
   is the service's own business (Whisper batches, ComfyUI queues jobs).
 
 **Requests that can never fit** (`vram_mib(X) > total − reserve_mib`) are
-answered `507` at once, with the numbers in the body. A peak that is only
+answered `507` at once, with the numbers in the body. VRAM held by pinned
+services cannot be freed by eviction, so it counts: a request is also `507`
+when `vram_mib(X) > total − reserve_mib − Σ used(pinned services other than
+X)` (gpusched-3is). Queued requests are re-checked on every evaluation and
+get the same `507` when pinned usage grows, instead of blocking the queue
+until their timeout. A peak that is only
 above the current `total − reserve_mib − foreign` is capped there: the unit
 waits for the whole GPU, because foreign VRAM moves (on mlbox an Ollama
 runner holds about 450 MiB more than `/api/ps` reports, which counts as

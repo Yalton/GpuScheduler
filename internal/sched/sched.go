@@ -77,6 +77,9 @@ type ServiceStatus struct {
 	ReservedMiB int    `json:"reserved_mib"`
 	InFlight    int    `json:"in_flight"`
 	Pinned      bool   `json:"pinned,omitempty"`
+	// WaitEstimate is how long a new interactive request would wait (queue
+	// plus recent job times); 0 when nothing is in the way or unknown.
+	WaitEstimate time.Duration `json:"wait_estimate_ns,omitempty"`
 }
 
 type QueuedRequest struct {

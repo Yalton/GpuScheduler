@@ -18,6 +18,12 @@ const AgeToInteractive = 10 * time.Minute
 // eviction candidates ("skipped for this round", design section 5).
 const EvictRetryAfter = 30 * time.Second
 
+// MaxRetryAfter caps the Retry-After of a queue timeout (gpusched-5lk).
+const MaxRetryAfter = 10 * time.Minute
+
+// jobHistory is how many finished job durations the rolling mean covers.
+const jobHistory = 8
+
 // UnitConfig is the scheduling view of one unit: a service, or later one model
 // of a multi-model service keyed "service/model".
 type UnitConfig struct {
@@ -186,11 +192,13 @@ type unitState struct {
 	learned    int
 	inFlight   int
 	extBusy    bool
-	lastEnd    time.Time // end of the last request or busy period (grace runs from here)
-	lastUsed   time.Time // LRU key and idle clock
-	skipUntil  time.Time // eviction skipped after a failed unload
-	backfilled bool      // admitted by backfill and still busy
-	waiters    []*queued // admitted, waiting for the unit to be ready
+	lastEnd    time.Time       // end of the last request or busy period (grace runs from here)
+	lastUsed   time.Time       // LRU key and idle clock
+	skipUntil  time.Time       // eviction skipped after a failed unload
+	backfilled bool            // admitted by backfill and still busy
+	waiters    []*queued       // admitted, waiting for the unit to be ready
+	jobStarts  []time.Time     // admit times of the jobs in flight, oldest first
+	jobDurs    []time.Duration // last jobHistory job durations, admit to release
 }
 
 type queued struct {
@@ -336,10 +344,8 @@ func (c *Core) Enqueue(now time.Time, s VRAMSnapshot, req Request) (uint64, *Rej
 		return 0, &Rejection{Status: http.StatusNotFound, Reason: fmt.Sprintf("unknown service %q", req.Service)}
 	}
 	prio := req.Priority
-	if p, most := u.cfg.VRAMMiB, s.TotalMiB-c.reserveMiB; p > most {
-		return 0, &Rejection{Status: http.StatusInsufficientStorage, Reason: fmt.Sprintf(
-			"%s needs %d MiB at peak (vram_mib), but the GPU has at most %d MiB for services (total %d − reserve %d; foreign now %d)",
-			unit, p, most, s.TotalMiB, c.reserveMiB, s.ForeignMiB)}
+	if rej := c.neverFits(u, req.Upgrade, req.Light, s); rej != nil {
+		return 0, rej
 	}
 	if prio != config.Batch {
 		prio = config.Interactive
@@ -350,6 +356,37 @@ func (c *Core) Enqueue(now time.Time, s VRAMSnapshot, req Request) (uint64, *Rej
 		light: req.Light && !req.Upgrade, arrived: now, expires: now.Add(u.cfg.QueueTimeout),
 	})
 	return c.nextID, nil
+}
+
+// pinnedUsed is the VRAM that pinned units other than u hold. Nothing can
+// unload them to make room (gpusched-3is).
+func (c *Core) pinnedUsed(u *unitState, s VRAMSnapshot) int {
+	n := 0
+	for _, name := range c.order {
+		if o := c.units[name]; o != u && o.cfg.Pin {
+			n += used(o, s)
+		}
+	}
+	return n
+}
+
+// neverFits is the 507 for a unit whose configured vram_mib is above what is
+// left for services even after every unpinned unit unloads: total − reserve −
+// the VRAM pinned units hold. Foreign VRAM is not counted, because it moves.
+// A light or upgraded request to a loaded unit needs no room and is never
+// refused.
+func (c *Core) neverFits(u *unitState, upgrade, light bool, s VRAMSnapshot) *Rejection {
+	if (upgrade || light) && u.phase == Loaded {
+		return nil
+	}
+	pinned := c.pinnedUsed(u, s)
+	p, most := u.cfg.VRAMMiB, s.TotalMiB-c.reserveMiB-pinned
+	if p <= most {
+		return nil
+	}
+	return &Rejection{Status: http.StatusInsufficientStorage, Reason: fmt.Sprintf(
+		"%s needs %d MiB at peak (vram_mib), but the GPU has at most %d MiB for it (total %d − reserve %d − pinned services %d; foreign now %d)",
+		u.cfg.Name, p, most, s.TotalMiB, c.reserveMiB, pinned, s.ForeignMiB)}
 }
 
 // Cancel withdraws a request that has not been admitted to the upstream yet
@@ -367,7 +404,7 @@ func (c *Core) Cancel(now time.Time, id uint64) bool {
 		for i, q := range u.waiters {
 			if q.id == id {
 				u.waiters = append(u.waiters[:i], u.waiters[i+1:]...)
-				c.endRequest(u, q.upgrade, now)
+				c.endRequest(u, q.upgrade, now, false)
 				return true
 			}
 		}
@@ -375,13 +412,24 @@ func (c *Core) Cancel(now time.Time, id uint64) bool {
 	return false
 }
 
-func (c *Core) endRequest(u *unitState, upgrade bool, now time.Time) {
+// endRequest ends a request. Only a job that ran (done) adds to the job
+// durations; a cancelled one does not. Upgrades are not jobs (gpusched-5lk).
+func (c *Core) endRequest(u *unitState, upgrade bool, now time.Time, done bool) {
 	u.lastUsed = now
 	if upgrade {
 		return
 	}
 	if u.inFlight > 0 {
 		u.inFlight--
+	}
+	if len(u.jobStarts) > 0 {
+		if done {
+			u.jobDurs = append(u.jobDurs, now.Sub(u.jobStarts[0]))
+			if len(u.jobDurs) > jobHistory {
+				u.jobDurs = u.jobDurs[1:]
+			}
+		}
+		u.jobStarts = u.jobStarts[1:]
 	}
 	if u.inFlight == 0 {
 		u.lastEnd = now
@@ -391,7 +439,7 @@ func (c *Core) endRequest(u *unitState, upgrade bool, now time.Time) {
 // Release ends an admitted request.
 func (c *Core) Release(now time.Time, unit string, upgrade bool) {
 	if u := c.units[unit]; u != nil {
-		c.endRequest(u, upgrade, now)
+		c.endRequest(u, upgrade, now, true)
 	}
 }
 
@@ -410,6 +458,9 @@ func (c *Core) StartDone(now time.Time, unit string, err error) {
 		for _, q := range waiters {
 			if !q.upgrade && u.inFlight > 0 {
 				u.inFlight--
+				if len(u.jobStarts) > 0 {
+					u.jobStarts = u.jobStarts[1:]
+				}
 			}
 			c.out = append(c.out, Decision{Kind: DecideReject, ID: q.id, Unit: unit, Waited: now.Sub(q.arrived),
 				Rejection: &Rejection{Status: http.StatusBadGateway, Reason: fmt.Sprintf("starting %s failed: %v", unit, err)}})
@@ -480,6 +531,7 @@ func (c *Core) SetRunning(now time.Time, unit string, running bool) {
 	case !running && u.phase == Loaded:
 		u.phase = Stopped
 		u.inFlight, u.extBusy = 0, false
+		u.jobStarts = nil
 	}
 }
 
@@ -549,13 +601,27 @@ func (c *Core) Evaluate(now time.Time, s VRAMSnapshot) []Decision {
 	}
 	c.queue = kept
 
-	// Queue timeouts.
+	// Requests that can no longer fit, because pinned units now hold more
+	// (gpusched-3is): 507, not a wait for the queue timeout.
+	kept = c.queue[:0]
+	for _, q := range c.queue {
+		if rej := c.neverFits(c.units[q.unit], q.upgrade, q.light, s); rej != nil {
+			c.out = append(c.out, Decision{Kind: DecideReject, ID: q.id, Unit: q.unit, Waited: now.Sub(q.arrived), Rejection: rej})
+			continue
+		}
+		kept = append(kept, q)
+	}
+	c.queue = kept
+
+	// Queue timeouts. The estimates look at the queue as it was before any of
+	// these requests left it.
+	all := append([]*queued(nil), c.queue...)
 	kept = c.queue[:0]
 	for _, q := range c.queue {
 		if !now.Before(q.expires) {
 			u := c.units[q.unit]
 			c.out = append(c.out, Decision{Kind: DecideReject, ID: q.id, Unit: q.unit, Waited: now.Sub(q.arrived),
-				Rejection: &Rejection{Status: http.StatusServiceUnavailable, RetryAfter: c.waitEstimate(u),
+				Rejection: &Rejection{Status: http.StatusServiceUnavailable, RetryAfter: c.waitEstimate(u, q, all, now),
 					Reason: fmt.Sprintf("%s: no VRAM within the queue timeout of %s", q.unit, u.cfg.QueueTimeout)}})
 			continue
 		}
@@ -624,18 +690,84 @@ func (c *Core) hasQueued(unit string) bool {
 	return false
 }
 
-// waitEstimate is the Retry-After for a queue timeout. There are no job-time
-// statistics yet, so it is the unit's queue timeout.
-func (c *Core) waitEstimate(u *unitState) time.Duration {
-	if u.cfg.QueueTimeout > 0 {
-		return u.cfg.QueueTimeout
+// meanJob is the rolling mean of u's job durations; false with no history.
+func (u *unitState) meanJob() (time.Duration, bool) {
+	if len(u.jobDurs) == 0 {
+		return 0, false
 	}
-	return time.Second
+	var sum time.Duration
+	for _, d := range u.jobDurs {
+		sum += d
+	}
+	return sum / time.Duration(len(u.jobDurs)), true
+}
+
+// estimate is the expected time until a request for u, behind the queued
+// requests in ahead, could run: the longest remaining time among the jobs
+// running on other, unpinned units (the mean job time minus the time a job
+// has run, at least 1 s), plus the mean job time of every request ahead
+// (they run one after another). ok is false when a unit it needs has no job
+// history yet.
+func (c *Core) estimate(u *unitState, ahead []*queued, now time.Time) (est time.Duration, ok bool) {
+	var blocked time.Duration
+	for _, n := range c.order {
+		o := c.units[n]
+		if o == u || o.cfg.Pin || !o.active() {
+			continue
+		}
+		mean, has := o.meanJob()
+		if !has {
+			return 0, false
+		}
+		rem := mean // a busy signal with no tracked job: assume a fresh one
+		if len(o.jobStarts) > 0 {
+			rem = 0
+			for _, st := range o.jobStarts {
+				rem = max(rem, mean-now.Sub(st))
+			}
+		}
+		blocked = max(blocked, max(rem, time.Second))
+	}
+	est = blocked
+	for _, a := range ahead {
+		mean, has := c.units[a.unit].meanJob()
+		if !has {
+			return 0, false
+		}
+		est += mean
+	}
+	return est, true
+}
+
+// waitEstimate is the Retry-After for the queue timeout of q: estimate for the
+// requests ahead of it in its class, at most MaxRetryAfter. It falls back to
+// the unit's queue timeout when there is no job history to go on, or nothing
+// known to wait for (gpusched-5lk).
+func (c *Core) waitEstimate(u *unitState, q *queued, all []*queued, now time.Time) time.Duration {
+	est, ok := c.estimate(u, ahead(all, q.class(now), q.id, now), now)
+	if !ok || est <= 0 {
+		est = u.cfg.QueueTimeout
+	}
+	return min(max(est, time.Second), MaxRetryAfter)
+}
+
+// ahead lists the queued jobs of class that arrived before id (id 0: all of
+// them). Light and upgrade requests start no job.
+func ahead(queue []*queued, class config.Priority, id uint64, now time.Time) []*queued {
+	var out []*queued
+	for _, a := range queue {
+		if a.light || a.upgrade || a.class(now) != class || (id != 0 && a.id >= id) {
+			continue
+		}
+		out = append(out, a)
+	}
+	return out
 }
 
 func (c *Core) admit(q *queued, u *unitState, now time.Time, need, room int) {
 	if !q.upgrade {
 		u.inFlight++
+		u.jobStarts = append(u.jobStarts, now)
 	}
 	u.lastUsed = now
 	switch u.phase {
@@ -832,15 +964,16 @@ func (c *Core) Status(now time.Time, s VRAMSnapshot) Status {
 		}
 		st.GPU.UsedMiB += used(u, s)
 		st.Services = append(st.Services, ServiceStatus{
-			Name:        n,
-			Listen:      u.cfg.Listen,
-			State:       state,
-			UsedMiB:     used(u, s),
-			PeakMiB:     c.peak(u, s),
-			LearnedMiB:  u.learned,
-			ReservedMiB: c.reserved(u, now, s),
-			InFlight:    u.inFlight,
-			Pinned:      u.cfg.Pin,
+			Name:         n,
+			Listen:       u.cfg.Listen,
+			State:        state,
+			UsedMiB:      used(u, s),
+			PeakMiB:      c.peak(u, s),
+			LearnedMiB:   u.learned,
+			ReservedMiB:  c.reserved(u, now, s),
+			InFlight:     u.inFlight,
+			Pinned:       u.cfg.Pin,
+			WaitEstimate: c.statusWait(u, now),
 		})
 	}
 	queue := append([]*queued(nil), c.queue...)
@@ -855,4 +988,15 @@ func (c *Core) Status(now time.Time, s VRAMSnapshot) Status {
 		st.Queue = append(st.Queue, QueuedRequest{Service: q.service, Model: q.model, Priority: q.class(now), Age: now.Sub(q.arrived)})
 	}
 	return st
+}
+
+// statusWait is the wait estimate for a new interactive request to u: zero if
+// nothing runs elsewhere and nothing is queued, or if there is no job history
+// to estimate from.
+func (c *Core) statusWait(u *unitState, now time.Time) time.Duration {
+	est, ok := c.estimate(u, ahead(c.queue, config.Interactive, 0, now), now)
+	if !ok {
+		return 0
+	}
+	return min(est, MaxRetryAfter)
 }
