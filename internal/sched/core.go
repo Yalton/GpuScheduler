@@ -239,13 +239,17 @@ func (c *Core) capacity(s VRAMSnapshot) int { return s.TotalMiB - c.reserveMiB -
 
 func used(u *unitState, s VRAMSnapshot) int { return s.UsedMiB[u.cfg.Name] }
 
-// peak is max(learned, vram_mib). A unit with neither has an unknown peak and
-// is treated as needing the whole GPU, so it runs only with everything else
-// unloaded (design section 6).
+// peak is max(learned, vram_mib), capped at the capacity. A unit with
+// neither has an unknown peak and is treated as needing the whole GPU, so it
+// runs only with everything else unloaded (design section 6). So is a unit
+// whose peak is above the capacity: foreign VRAM moves (an Ollama runner holds
+// more than /api/ps reports, other processes come and go), so a peak that does
+// not fit right now is not proof that it never will (gpusched-72u.9).
 func (c *Core) peak(u *unitState, s VRAMSnapshot) int {
 	p := max(u.learned, u.cfg.VRAMMiB)
-	if p == 0 {
-		return c.capacity(s)
+	capa := c.capacity(s)
+	if p == 0 || (p > capa && capa > 0) {
+		return capa
 	}
 	return p
 }
@@ -296,8 +300,10 @@ func (q *queued) class(now time.Time) config.Priority {
 }
 
 // Enqueue adds a request. Its unit is "service/model" if that unit exists,
-// otherwise the service. It answers 507 at once when the unit can
-// never fit: peak > total − reserve_mib − foreign.
+// otherwise the service. It answers 507 at once when the unit can never
+// fit: its configured vram_mib is above total − reserve_mib, which no amount
+// of unloading can provide. A peak that is only above the current capacity
+// (total − reserve_mib − foreign) waits for the whole GPU instead.
 func (c *Core) Enqueue(now time.Time, s VRAMSnapshot, req Request) (uint64, *Rejection) {
 	unit := UnitKey(req.Service, req.Model)
 	if c.units[unit] == nil {
@@ -308,10 +314,10 @@ func (c *Core) Enqueue(now time.Time, s VRAMSnapshot, req Request) (uint64, *Rej
 		return 0, &Rejection{Status: http.StatusNotFound, Reason: fmt.Sprintf("unknown service %q", req.Service)}
 	}
 	prio := req.Priority
-	if p, capa := c.peak(u, s), c.capacity(s); p > capa {
+	if p, most := u.cfg.VRAMMiB, s.TotalMiB-c.reserveMiB; p > most {
 		return 0, &Rejection{Status: http.StatusInsufficientStorage, Reason: fmt.Sprintf(
-			"%s needs %d MiB at peak, but the GPU has at most %d MiB for services (total %d − reserve %d − foreign %d)",
-			unit, p, capa, s.TotalMiB, c.reserveMiB, s.ForeignMiB)}
+			"%s needs %d MiB at peak (vram_mib), but the GPU has at most %d MiB for services (total %d − reserve %d; foreign now %d)",
+			unit, p, most, s.TotalMiB, c.reserveMiB, s.ForeignMiB)}
 	}
 	if prio != config.Batch {
 		prio = config.Interactive

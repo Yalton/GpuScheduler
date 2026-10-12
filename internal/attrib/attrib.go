@@ -306,3 +306,19 @@ func (r *Resolver) Attribute(ctx context.Context, smp gpu.Sample) Attribution {
 	a.Err = errors.Join(errs...)
 	return a
 }
+
+// CanSeePIDs reports whether this process can see any of pids in /proc. It is
+// true for an empty list. False means gpusched runs in its own PID namespace
+// (a container without --pid=host): NVML reports host PIDs, none of them exist
+// here, and every process would silently count as foreign (gpusched-5e8).
+func (r *Resolver) CanSeePIDs(pids []int) bool {
+	if len(pids) == 0 {
+		return true
+	}
+	for _, pid := range pids {
+		if _, err := os.Stat(filepath.Join(r.procRoot, strconv.Itoa(pid))); err == nil {
+			return true
+		}
+	}
+	return false
+}

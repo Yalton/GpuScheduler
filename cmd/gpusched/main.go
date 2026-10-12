@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"gpusched/internal/app"
+	"gpusched/internal/attrib"
 	"gpusched/internal/config"
 	"gpusched/internal/gpu"
 )
@@ -54,6 +55,7 @@ func main() {
 		os.Exit(1)
 	}
 	defer closeGPU()
+	warnPIDNamespace(dev, log)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -73,6 +75,23 @@ func openGPU(cfg *config.Config, fakeMiB int) (gpu.GPU, func(), error) {
 		return nil, nil, fmt.Errorf("NVML init for GPU %d failed: %w (needs the NVIDIA driver's libnvidia-ml.so; in a container run with --gpus all and NVIDIA_DRIVER_CAPABILITIES=utility; for a local run without a GPU use --fake-gpu <MiB>)", cfg.GPU.Index, err)
 	}
 	return dev, func() { dev.Close() }, nil
+}
+
+// warnPIDNamespace logs a warning when NVML lists processes but none of them
+// exist in /proc: gpusched then runs in its own PID namespace and every
+// process counts as foreign. Run the container with --pid=host (gpusched-5e8).
+func warnPIDNamespace(dev gpu.GPU, log *slog.Logger) {
+	procs, err := dev.Processes()
+	if err != nil {
+		return
+	}
+	pids := make([]int, len(procs))
+	for i, p := range procs {
+		pids[i] = p.PID
+	}
+	if !attrib.New(nil, attrib.Options{}).CanSeePIDs(pids) {
+		log.Warn("none of the GPU processes are visible in /proc; VRAM cannot be attributed to services and counts as foreign. In a container, run with --pid=host", "gpu_processes", len(pids))
+	}
 }
 
 func run(ctx context.Context, cfg *config.Config, dev gpu.GPU, log *slog.Logger) error {

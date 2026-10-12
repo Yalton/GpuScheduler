@@ -329,3 +329,20 @@ func TestDockerHostEnv(t *testing.T) {
 		t.Fatalf("socket %q", got)
 	}
 }
+
+func TestCanSeePIDs(t *testing.T) {
+	r := New(nil, Options{ProcRoot: "testdata/proc", Docker: &fakeLister{}})
+	for _, tc := range []struct {
+		pids []int
+		want bool
+	}{
+		{nil, true},
+		{[]int{1001}, true},
+		{[]int{999999, 1003}, true},
+		{[]int{999998, 999999}, false},
+	} {
+		if got := r.CanSeePIDs(tc.pids); got != tc.want {
+			t.Errorf("CanSeePIDs(%v) = %v, want %v", tc.pids, got, tc.want)
+		}
+	}
+}

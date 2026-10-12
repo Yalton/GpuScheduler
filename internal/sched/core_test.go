@@ -477,23 +477,50 @@ func TestQueueTimeout503(t *testing.T) {
 }
 
 func TestNeverFits507(t *testing.T) {
-	units := append(testUnits(nil), UnitConfig{Name: "huge", VRAMMiB: 24000, QueueTimeout: time.Minute})
+	// vram_mib above total − reserve_mib (24052) cannot fit even on an empty GPU.
+	units := append(testUnits(nil), UnitConfig{Name: "huge", VRAMMiB: 24100, QueueTimeout: time.Minute})
 	s := newSim(t, units)
 	_, rej := s.c.Enqueue(s.now, s.snap(), Request{Service: "huge"})
 	if rej == nil || rej.Status != http.StatusInsufficientStorage {
 		t.Fatalf("rejection = %+v, want 507", rej)
 	}
-	// Wan fits until foreign VRAM grows past its margin of 404 MiB.
-	s.foreign += 500
-	_, rej = s.c.Enqueue(s.now, s.snap(), Request{Service: "wan"})
-	if rej == nil || rej.Status != http.StatusInsufficientStorage {
-		t.Fatalf("rejection = %+v, want 507", rej)
-	}
-	// A learned peak above the capacity also never fits.
-	s.foreign = foreignMiB
-	s.c.SetLearnedPeak("ace", 23500)
-	if _, rej = s.c.Enqueue(s.now, s.snap(), Request{Service: "ace"}); rej == nil || rej.Status != 507 {
-		t.Fatalf("rejection = %+v, want 507", rej)
+}
+
+// A peak above the current capacity (foreign VRAM grew, or a learned peak went
+// past it) is not a 507: the unit waits for the whole GPU (gpusched-72u.9).
+// On mlbox an Ollama runner holds about 450 MiB more than /api/ps reports,
+// which counts as foreign until the model is unloaded.
+func TestPeakAboveCapacityWaitsForWholeGPU(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(s *sim)
+	}{
+		{"foreign grew", func(s *sim) { s.foreign += 500 }},
+		{"learned peak", func(s *sim) { s.c.SetLearnedPeak("wan", 23500) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newSim(t, testUnits(nil))
+			done := s.run("whisper")
+			s.done(done)
+			s.advance(2 * time.Minute) // past whisper's grace
+			tc.setup(s)
+			if p, capa := s.c.peak(s.c.units["wan"], s.snap()), s.c.capacity(s.snap()); p != min(capa, max(specs["wan"].peak, s.c.units["wan"].learned)) {
+				t.Fatalf("peak(wan) = %d, capacity %d", p, capa)
+			}
+			id, rej := s.c.Enqueue(s.now, s.snap(), Request{Service: "wan", Priority: config.Batch})
+			if rej != nil {
+				t.Fatalf("enqueue wan: %v, want queued", rej)
+			}
+			s.units[id] = "wan"
+			s.eval()
+			if !slices.Equal(s.unloads, []string{"whisper"}) {
+				t.Fatalf("unloads = %v, want [whisper]", s.unloads)
+			}
+			s.unloaded("whisper", nil)
+			if !slices.Contains(s.starts, "wan") {
+				t.Fatalf("starts = %v, want wan started once the GPU is empty", s.starts)
+			}
+		})
 	}
 }
 

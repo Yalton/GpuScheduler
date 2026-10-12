@@ -1,0 +1,121 @@
+# gpusched config for mlbox (RTX 4090, 24564 MiB). docs/design.md sections 4 and 9.
+#
+# gpusched runs as a container on the docker network sablier-net, so it
+# reaches each GPU service by container name. It publishes the ports the
+# services had behind Traefik/Sablier (and Ollama's :11434), so clients do not
+# change. See deploy/mlbox/README.md for the switch and the rollback.
+#
+# vram_mib values are the measured peaks from gpusched-419 (bd memories
+# vram-footprints), rounded up. They are floors: learned peaks win if higher.
+
+gpu:
+  index: 0
+  reserve_mib: 512
+  sample_hz: 2
+
+admin:
+  # Inside the container. compose.yaml publishes it on 127.0.0.1:9400 only.
+  listen: "0.0.0.0:9400"
+
+state_file: /var/lib/gpusched/state.json
+
+defaults:
+  queue_timeout: 120s
+  idle_stop_after: 30m      # same as Sablier's session length before the switch
+  start_timeout: 180s
+  busy_grace: 60s
+
+services:
+  # --- interactive: SlopSuite polls about 40 s, so give up after 35 s ---
+
+  whisper:
+    listen: ":8001"
+    upstream: "http://whisper-api:8000"
+    lifecycle: { driver: docker, container: whisper-api }
+    ready: { path: /docs }
+    vram_mib: 5600            # 5460 on a 129 s clip (batch 8)
+    priority: interactive
+    queue_timeout: 35s
+    unload: [stop]
+
+  kokoro:
+    listen: ":8880"
+    upstream: "http://kokoro-tts:8880"
+    lifecycle: { driver: docker, container: kokoro-tts }
+    ready: { path: /health }
+    vram_mib: 1300            # 1258
+    priority: interactive
+    queue_timeout: 35s
+    unload: [stop]
+
+  speaker:
+    listen: ":8060"
+    upstream: "http://speaker-inference:8060"
+    lifecycle: { driver: docker, container: speaker-inference }
+    ready: { path: /health }
+    vram_mib: 2600            # 2564 after the first diarize
+    priority: interactive
+    queue_timeout: 35s
+    unload: [stop]
+
+  ollama:
+    listen: ":11434"
+    # Ollama's container joins sablier-net; its own host port moved to
+    # 127.0.0.1:11437 (11435 is taken by localai-compat on mlbox).
+    upstream: "http://ollama-ollama-1:11434"
+    lifecycle: { driver: none }
+    priority: interactive
+    queue_timeout: 120s
+    models:
+      key: json:.model
+      unload: { http: { method: POST, path: /api/generate, body: '{"model":"{{.Model}}","keep_alive":0}' } }
+      loaded: { probe: { path: /api/ps, expr: '[.models[].name]' } }
+      vram_mib:
+        "qwen3:14b": 14400              # 14328 at ctx 32768
+        "mxbai-embed-large:latest": 1100  # 1020
+        # A 30B model (18 GB on disk). Not installed at rollout time; kept so
+        # that if it comes back it never clears the GPU blindly (gpusched-wxt).
+        "muse-glimmer:latest": 19000
+
+  # --- batch: image, video and music jobs ---
+
+  a1111:
+    listen: ":7860"
+    upstream: "http://webui-docker-auto-1:7860"
+    lifecycle: { driver: docker, container: webui-docker-auto-1 }
+    ready: { path: /sdapi/v1/sd-models }
+    vram_mib: 2900            # 2874 at 512x512, --medvram
+    priority: batch
+    busy:
+      # Also catches jobs started from the web UI.
+      probe: { path: /sdapi/v1/progress, expr: '.state.job_count > 0' }
+    unload: [stop]
+
+  comfyui:
+    listen: ":8188"
+    upstream: "http://wan22-comfyui:8188"
+    lifecycle: { driver: docker, container: wan22-comfyui }
+    ready: { path: /system_stats }
+    vram_mib: 23500           # 23056 on the smoke workflow, even with --lowvram
+    priority: batch
+    busy:
+      # Jobs run after POST /prompt returns.
+      probe: { path: /queue, expr: '(.queue_running + .queue_pending) | length > 0' }
+    unload:
+      # Drops it to about 526 MiB (the CUDA context) without a restart.
+      - { http: { method: POST, path: /free, body: '{"unload_models":true,"free_memory":true}' } }
+      - stop
+
+  acestep:
+    listen: ":8002"
+    upstream: "http://acestep:8001"
+    lifecycle: { driver: docker, container: acestep }
+    ready: { path: /health }
+    start_timeout: 300s       # 30 s to /health; README warns of 1-2 min model loads
+    vram_mib: 18800           # 18356
+    priority: batch
+    busy:
+      # Jobs are submitted with POST /release_task and polled with
+      # /query_result. /v1/stats counts the job store (no API key set on mlbox).
+      probe: { path: /v1/stats, expr: '(.data.jobs.running + .data.jobs.queued + .data.queue_size) > 0' }
+    unload: [stop]

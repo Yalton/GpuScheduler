@@ -1,0 +1,68 @@
+# gpusched example for one GPU and three services. Copy it to gpusched.yaml
+# and edit. The container runs with --network host, so every upstream below is
+# a host address. Point your clients at the "listen" ports.
+
+gpu:
+  index: 0          # NVML device index (nvidia-smi -L)
+  reserve_mib: 512  # always keep this much VRAM free for the desktop/driver
+  sample_hz: 2      # NVML sampling rate; gpusched samples faster while a job runs
+
+admin:
+  listen: "127.0.0.1:9400"   # /status, /metrics, /services/<name>/{start,unload}
+
+state_file: /var/lib/gpusched/state.json   # learned peaks; keep it on a volume
+
+defaults:
+  queue_timeout: 120s     # how long a request may wait for VRAM before a 503
+  idle_stop_after: 30m    # stop an idle service after this long (0 = never)
+
+services:
+  # A synchronous API: the request returns when the work is done, so "busy"
+  # means "a request is in flight" and needs no probe. The container must
+  # already exist (docker create / compose up --no-start); gpusched only
+  # runs docker start and docker stop.
+  whisper:
+    listen: ":8001"
+    upstream: "http://127.0.0.1:18001"       # the container's published port
+    lifecycle: { driver: docker, container: whisper-api }
+    ready: { path: /docs }                    # poll until this returns 200
+    # vram_mib is optional. Leave it out to let gpusched learn the peak; it
+    # will then admit this service alone on the GPU the first time.
+    vram_mib: 5500
+    priority: interactive
+    queue_timeout: 35s                        # shorter than the client's own timeout
+
+  # A service that accepts a job and returns at once. The HTTP call ends long
+  # before the GPU work does, so a probe says when it is really finished.
+  comfyui:
+    listen: ":8188"
+    upstream: "http://127.0.0.1:18188"
+    lifecycle: { driver: docker, container: comfyui }
+    ready: { path: /system_stats }
+    vram_mib: 23500
+    priority: batch                           # interactive requests go first
+    busy:
+      # ComfyUI /queue lists running and pending jobs as arrays.
+      probe: { path: /queue, expr: '(.queue_running + .queue_pending) | length > 0' }
+      grace: 2m                               # keep the model through short pauses in a web UI session
+    # ComfyUI keeps VRAM after a job. POST /free drops it in about a second,
+    # which is much cheaper than a cold start, so try it before stopping.
+    unload:
+      - { http: { method: POST, path: /free, body: '{"unload_models":true,"free_memory":true}' } }
+      - stop
+    idle_stop_after: 10m
+
+  # Ollama is always running, so there is nothing to start or stop. Each
+  # model is its own schedulable unit, chosen by the request's "model" field.
+  ollama:
+    listen: ":11434"                          # the port clients already use
+    upstream: "http://127.0.0.1:11435"        # move Ollama itself here
+    lifecycle: { driver: none }
+    models:
+      key: json:.model
+      unload: { http: { method: POST, path: /api/generate, body: '{"model":"{{.Model}}","keep_alive":0}' } }
+      loaded: { probe: { path: /api/ps, expr: '[.models[].name]' } }
+      # Models not listed here start with an unknown peak, which makes
+      # gpusched unload everything else before the first request. List the
+      # ones you use.
+      vram_mib: { "qwen3:14b": 14400, "mxbai-embed-large": 1100 }

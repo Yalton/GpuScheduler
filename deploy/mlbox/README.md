@@ -1,0 +1,139 @@
+# gpusched on mlbox
+
+mlbox (192.168.50.210, RTX 4090, 24564 MiB) runs gpusched in front of its six
+GPU services and Ollama. It replaced Traefik + Sablier on 2026-10-12
+(bead gpusched-72u.9). Design: `docs/design.md` sections 4, 7 and 9.
+
+| Port | Service | Container (on `sablier-net`) |
+|---|---|---|
+| 8001 | Whisper | `whisper-api:8000` |
+| 8880 | Kokoro TTS | `kokoro-tts:8880` |
+| 8060 | speaker-inference | `speaker-inference:8060` |
+| 7860 | A1111 | `webui-docker-auto-1:7860` |
+| 8188 | ComfyUI / Wan2.2 | `wan22-comfyui:8188` |
+| 8002 | ACE-Step | `acestep:8001` |
+| 11434 | Ollama | `ollama-ollama-1:11434` |
+| 127.0.0.1:9400 | gpusched admin (`/status`, `/metrics`) | |
+
+The Ancilla GPU gateway (user unit `ancilla-gpu-gateway.service`, `:11436`) is
+unchanged. Its upstream `127.0.0.1:11434` now reaches gpusched. Open WebUI
+talks to Ollama through Ancilla (`host.docker.internal:11436`).
+
+## Files
+
+| In this directory | On mlbox |
+|---|---|
+| `gpusched.yaml` | `~/Documents/Docker/gpusched/gpusched.yaml` |
+| `compose.yaml` | `~/Documents/Docker/gpusched/compose.yaml` |
+| `rollback.sh` | `~/Documents/Docker/gpusched/rollback.sh` |
+| `smoke.sh` | `~/Documents/Docker/gpusched/smoke.sh` (one request per service) |
+
+Files changed outside that directory (originals in
+`~/gpusched-backup-20261012T204905Z/files/<absolute path>`, with a preflight
+record in `.../preflight/`):
+
+- `~/Documents/Docker/Ollama/docker-compose.yml`: port `11434:11434` became
+  `127.0.0.1:11437:11434` (11435 belongs to localai-compat), and the service
+  joined `sablier-net`.
+- `~/Documents/Docker/sablier/docker-compose.yml`: the six GPU port
+  publications were removed, plus a "retired" header.
+- `~/Documents/Docker/sablier/traefik/dynamic.yml`: the GPU routers, Sablier
+  middlewares and services were removed (`http: {}`).
+- `traefik` and `sablier` containers are stopped. They served nothing else,
+  and a running Sablier would stop containers that gpusched manages.
+
+The GPU service compose files were not changed. Their `sablier.*` labels are
+harmless while Sablier is stopped.
+
+## Operating
+
+```bash
+ssh yalt@192.168.50.210
+curl -s 127.0.0.1:9400/status | python3 -m json.tool    # units, VRAM, queue
+curl -s 127.0.0.1:9400/metrics | grep ^gpusched_
+docker logs -f gpusched                                 # JSON decisions
+curl -s -X POST 127.0.0.1:9400/services/comfyui/unload  # manual unload (409 if busy)
+curl -s -X POST '127.0.0.1:9400/services/ollama/unload?model=qwen3:14b'
+bash ~/Documents/Docker/gpusched/smoke.sh kokoro whisper  # or no args for all
+```
+
+Services start on the first request and stop after 30 min idle, or sooner
+when another request needs the VRAM. A request that waits gets an
+`X-GPU-Wait-Ms` response header. Whisper, Kokoro and speaker give up with
+`503` after 35 s in the queue. A service stays busy for 60 s after its last
+request (`busy_grace`), so an interactive request can wait up to about a
+minute behind a service that has just finished.
+
+## Updating gpusched
+
+```bash
+# on the workstation, in this repo
+docker build -t gpusched:<tag> .
+docker save gpusched:<tag> | gzip -1 | ssh yalt@192.168.50.210 'gunzip | docker load'
+scp deploy/mlbox/{gpusched.yaml,compose.yaml,rollback.sh,smoke.sh} yalt@192.168.50.210:Documents/Docker/gpusched/
+# on mlbox
+cd ~/Documents/Docker/gpusched
+echo GPUSCHED_IMAGE=gpusched:<tag> > .env   # or edit the default in compose.yaml
+docker run --rm -v $PWD/gpusched.yaml:/etc/gpusched.yaml:ro gpusched:<tag> -check
+docker compose up -d
+```
+
+Restarting gpusched does not touch the services: it reconciles with the
+running containers and Ollama's `/api/ps` at startup. Learned peaks live in
+the `gpusched_gpusched-state` volume.
+
+## Switch (what was done on 2026-10-12)
+
+1. Preflight and backup: record `docker ps -a`, `docker network ls`,
+   `nvidia-smi`, `ss -ltnp`, the Ancilla journal and `docker inspect` of
+   Ollama, Traefik and Sablier into `~/gpusched-backup-<UTC ts>/preflight/`;
+   copy the three Sablier/Traefik files and the Ollama compose file into
+   `~/gpusched-backup-<UTC ts>/files/` with `cp -a --parents`. Check that no
+   GPU job is running (Traefik access log, `nvidia-smi`).
+2. Dry run: gpusched with the same config (but `idle_stop_after: 0`) on
+   loopback ports 18001 and up, admin 19400, while Traefik still owned the
+   real ports. One Kokoro and one Whisper request through it, a cold start of
+   speaker-inference, a manual unload, `/status` attribution. Then remove it.
+3. Switch (about 3 s without a listener):
+   ```bash
+   # new files were staged as *.new and checked with docker compose config -q
+   docker stop traefik sablier
+   cd ~/Documents/Docker/Ollama && docker compose up -d     # recreates on 127.0.0.1:11437 + sablier-net
+   cd ~/Documents/Docker/gpusched && docker compose up -d
+   ```
+4. Verify: `smoke.sh` against `192.168.50.210`, Ollama through `:11434` and
+   through Ancilla `:11436`, Open WebUI's path, an eviction (Whisper idle,
+   then the ComfyUI smoke workflow), `/status`, `/metrics`, and the Ancilla
+   journal.
+
+## Rollback
+
+```bash
+ssh yalt@192.168.50.210 bash ~/Documents/Docker/gpusched/rollback.sh
+```
+
+It uses the newest `~/gpusched-backup-*/` (or the directory you pass). It
+stops and removes the gpusched container (the state volume stays), restores
+the four files, recreates Ollama on `0.0.0.0:11434` without `sablier-net`,
+and recreates Traefik + Sablier with the six ports. Then check one request
+per service through the old ports:
+
+```bash
+bash ~/Documents/Docker/gpusched/smoke.sh
+```
+
+If only the Ollama side misbehaves (for example the Ancilla gate stays
+closed), give `:11434` back to Ollama and keep gpusched for the six GPU
+services:
+
+```bash
+bash ~/Documents/Docker/gpusched/rollback.sh --ollama-only
+```
+
+That restores the Ollama compose file, drops the `ollama` block from
+`gpusched.yaml` (the old one is kept as `gpusched.yaml.with-ollama`),
+comments out the `11434` port in `compose.yaml`, and recreates both
+containers.
+
+None of this needs root. Nothing in `/var/log/gpu-vram` or the Ancilla unit
+is touched by the switch or the rollback.

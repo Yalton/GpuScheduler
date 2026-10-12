@@ -1,0 +1,189 @@
+# gpusched
+
+gpusched is a reverse proxy that sits in front of the services on your GPU. It starts a service only when its VRAM fits, unloads idle services (least recently used first) to make room, and queues the request when nothing can be freed. It never interrupts a running job.
+
+Use it when several services share one GPU and their combined VRAM does not fit, for example an image generator, a speech model and an LLM server on a single 24 GB card. If everything you run fits at once, you do not need it. The full design is in [docs/design.md](docs/design.md).
+
+```
+clients ──> gpusched (one listener per service)
+              │  admission, queue, eviction
+              ├──> lifecycle drivers: docker | compose | systemd | command | none
+              ├──> NVML: free VRAM and VRAM per process
+              └──> your services (containers, units, processes)
+```
+
+## Quickstart
+
+1. Copy the example and edit it for your services:
+
+   ```bash
+   cp examples/single-gpu.yaml gpusched.yaml
+   docker run --rm -v $PWD/gpusched.yaml:/etc/gpusched.yaml:ro gpusched --config /etc/gpusched.yaml --check
+   ```
+
+2. Run it:
+
+   ```bash
+   docker run -d --name gpusched --restart unless-stopped \
+     --gpus all -e NVIDIA_DRIVER_CAPABILITIES=utility \
+     --pid=host \
+     -v /var/run/docker.sock:/var/run/docker.sock \
+     -v $PWD/gpusched.yaml:/etc/gpusched.yaml:ro \
+     -v gpusched-state:/var/lib/gpusched \
+     --network host \
+     gpusched
+   ```
+
+   - `--gpus all` makes the NVIDIA container runtime mount `libnvidia-ml.so`, which is not in the image. The `utility` capability is all gpusched needs.
+   - `--pid=host` is required. NVML reports host PIDs, and gpusched maps them to services through `/proc/<pid>/cgroup`. Without it every process counts as foreign and nothing is attributed.
+   - The Docker socket is used by the `docker` and `compose` drivers and to map container IDs to names. For the `compose` driver, mount the compose project directories at the same paths as on the host.
+   - `/var/lib/gpusched` holds the state file (learned VRAM peaks). Use a volume so it survives the container.
+   - `--network host` lets each service listen on its configured port and reach upstreams on loopback. Without it, publish every `listen` port and the admin port.
+   - Ports: the admin listener is `127.0.0.1:9400` by default, and every service listens on its own `listen` address.
+
+3. Move your services off the ports clients use (publish them on private or loopback ports, as in the example's `upstream` values), then point clients at gpusched's `listen` ports.
+
+4. Check it:
+
+   ```bash
+   curl -s localhost:9400/status
+   ```
+
+Leave `vram_mib` out at first if you do not know a service's footprint. gpusched learns the peak from the first runs. For a service with no `vram_mib` and no learned value, the first request is admitted only when nothing else is loaded.
+
+To try it without a GPU, add `--fake-gpu 24576` (an in-memory GPU with 24576 MiB and no processes) and drop `--gpus all`. Nothing is attributed to services in this mode, so it is only good for checking the config, the proxying and `/status`.
+
+## Config reference
+
+One YAML file, default `/etc/gpusched.yaml`. Unknown keys are errors. Durations are Go durations (`30s`, `2m`, `1h`) or `0`. [examples/single-gpu.yaml](examples/single-gpu.yaml) shows most of it.
+
+### Top level
+
+| Field | Default | Meaning |
+|---|---|---|
+| `gpu.index` | `0` | NVML device index |
+| `gpu.reserve_mib` | `512` | VRAM that is always kept free |
+| `gpu.sample_hz` | `2` | NVML sampling rate; faster while a job runs |
+| `admin.listen` | `127.0.0.1:9400` | Address of the admin listener |
+| `state_file` | `/var/lib/gpusched/state.json` | Learned peaks and LRU history |
+| `defaults.queue_timeout` | `120s` | How long a request may wait for VRAM before a 503 |
+| `defaults.idle_stop_after` | `30m` | Stop an idle service after this long even without pressure; `0` = never |
+| `defaults.start_timeout` | `180s` | How long a started service has to become ready |
+| `defaults.busy_grace` | `60s` | A service counts as busy this long after its last request |
+| `services` | required | Map of service name to service; at least one |
+
+### Per service (`services.<name>`)
+
+| Field | Default | Meaning |
+|---|---|---|
+| `listen` | required | Address gpusched listens on for this service; must be unique |
+| `upstream` | required | `http://` or `https://` URL of the real service |
+| `lifecycle` | required | How to start and stop it; see drivers below |
+| `ready.path` | none | Path polled after a start until it returns 200. Without it, gpusched waits for a TCP connection to the upstream |
+| `vram_mib` | 0 (unknown) | Floor and initial guess for the peak. A higher learned peak wins |
+| `priority` | `interactive` | `interactive` or `batch`. Interactive requests are served first |
+| `pin` | `false` | Never evict this service |
+| `queue_timeout` | `defaults.queue_timeout` | Per-service queue wait |
+| `idle_stop_after` | `defaults.idle_stop_after` | Per-service idle stop |
+| `start_timeout` | `defaults.start_timeout` | Per-service start wait |
+| `busy.probe` | none | Probe for jobs that outlive the HTTP call; see below |
+| `busy.grace` | `defaults.busy_grace` | Per-service grace after the last request |
+| `unload` | none | Ordered unload actions: `{http: {method, path, body}}` or `stop`. `method` defaults to `POST`; `GET`, `POST`, `PUT`, `DELETE`, `PATCH` are allowed. `stop` is not allowed with driver `none` |
+| `models` | none | Per-model units for Ollama-style servers; see below |
+
+Without `unload`, a service is unloaded the way its driver stops it.
+
+### Lifecycle drivers
+
+`lifecycle` takes `driver` plus the fields for that driver.
+
+| Driver | Fields | Start | Stop | Limits |
+|---|---|---|---|---|
+| `docker` | `container` | `docker start` | `docker stop` | The container must already exist |
+| `compose` | `file`, `service` | `docker compose -f <file> up -d <service>` | `docker compose -f <file> stop <service>` | The file path must be the same inside the container as on the host |
+| `systemd` | `unit`, `user` (`true` for a `--user` unit) | `systemctl start` | `systemctl stop` | Does not work from the container image: it cannot reach the host's systemd. Run gpusched on the host to use it |
+| `command` | `start`, `stop` | `sh -c "<start>"` | `sh -c "<stop>"` | Runs inside gpusched's container (or on the host if gpusched runs there). The service's VRAM is not attributed to it yet, so it counts as foreign |
+| `none` | none | already running | n/a | Only `unload` actions apply; used for Ollama, vLLM and similar |
+
+### Busy detection
+
+By default a service is busy while a proxied request is in flight. That is right for synchronous APIs. Open WebSocket connections do not count, so a browser tab left open does not pin a service.
+
+Some services accept a job and return at once. Give those a `busy.probe`: gpusched polls `path` while the service is loaded (every `interval`, default `1s`) and evaluates the jq expression `expr` on the JSON reply. Any result other than false or null means busy.
+
+```yaml
+# ComfyUI: running or pending jobs
+busy:
+  probe: { path: /queue, expr: '(.queue_running + .queue_pending) | length > 0' }
+
+# AUTOMATIC1111: /sdapi/v1/progress also sees jobs started from its web UI
+busy:
+  probe: { path: /sdapi/v1/progress, expr: '.state.job_count > 0 or .progress > 0' }
+```
+
+Check an expression against the live service first: `curl -s host:port/queue | jq '(.queue_running + .queue_pending) | length > 0'`.
+
+### Models block (Ollama)
+
+For a server that hosts several models, set `lifecycle: { driver: none }` and a `models` block. Each model becomes its own unit, chosen by the request body.
+
+| Field | Meaning |
+|---|---|
+| `key` | Where the model name is in the request: `json:<jq path>`, for example `json:.model` |
+| `unload` | HTTP action that unloads one model; `{{.Model}}` is replaced by the name |
+| `loaded.probe` | `path` and `expr` (and optional `interval`, default `5s`); the expression returns the list of loaded model names. For Ollama, `/api/ps` with `[.models[].name]` |
+| `vram_mib` | Map of model name to its peak MiB |
+
+```yaml
+ollama:
+  listen: ":11434"
+  upstream: "http://127.0.0.1:11435"
+  lifecycle: { driver: none }
+  models:
+    key: json:.model
+    unload: { http: { method: POST, path: /api/generate, body: '{"model":"{{.Model}}","keep_alive":0}' } }
+    loaded: { probe: { path: /api/ps, expr: '[.models[].name]' } }
+    vram_mib: { "qwen3:14b": 14400 }
+```
+
+Move Ollama itself to the `upstream` port so gpusched can take over the port clients already use.
+
+## Flags
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--config` | `/etc/gpusched.yaml` | Config file |
+| `--check` | off | Validate the config, print the service count and exit |
+| `--probe-gpu` | off | Print VRAM per process and the service each belongs to, then exit |
+| `--fake-gpu <MiB>` | 0 (use NVML) | Development: an in-memory GPU of this size with no processes |
+| `--debug` | off | Log at debug level |
+
+Logs are JSON on stderr, one line per admission, eviction and unload with the numbers that decided it.
+
+## Admin endpoints and metrics
+
+All on `admin.listen`.
+
+| Endpoint | Meaning |
+|---|---|
+| `GET /status` | GPU totals, each unit's state, used, peak and reserved VRAM, the queue and recent events |
+| `GET /metrics` | Prometheus metrics |
+| `POST /services/<name>/start` | Admit and start a service (evicting others if needed), leave it idle. Add `?model=<name>` for an Ollama model |
+| `POST /services/<name>/unload` | Unload a service or model (`?model=`). `409` if it is busy or not loaded |
+
+Every proxied response carries `X-GPU-Wait-Ms`, the time spent waiting for admission. A client can send `X-GPU-Priority: batch` to lower its own request.
+
+Metrics: `gpusched_admissions_total`, `gpusched_rejections_total`, `gpusched_queue_wait_seconds`, `gpusched_evictions_total` (by reason: evict, idle, manual), `gpusched_unload_failures_total`, `gpusched_cold_starts_total`, `gpusched_start_failures_total`, `gpusched_queue_length`, `gpusched_vram_used_mib`, `gpusched_vram_peak_mib`, `gpusched_vram_reserved_mib`, `gpusched_unit_state` and `gpusched_gpu_mib` (kinds: total, used, foreign, reserve, headroom).
+
+## How admission and eviction work
+
+A request is admitted when the service's expected peak minus what it already holds fits in the headroom: total VRAM, minus `reserve_mib`, minus VRAM held by processes gpusched does not manage ("foreign"), minus what every other service has reserved. A busy service reserves its peak; an idle one reserves what it holds. If the request does not fit, gpusched unloads idle services (not busy, not in grace, not pinned) in least-recently-used order until it does, waiting for NVML to confirm each release. If even that is not enough, the request waits in a queue, interactive before batch and first in first out within a class, with a limited backfill rule. After `queue_timeout` it gets a 503. A request that could never fit gets a 507 at once. Sections 5 and 6 of [docs/design.md](docs/design.md) have the details, including footprint learning.
+
+## Known limitations
+
+- A service with `driver: none` and no `models` block (a single-model vLLM, say) has its process VRAM counted as foreign, and it is counted again as its own reservation while busy. Ollama with a `models` block is not affected.
+- A model that is not in `models.vram_mib` and has not been seen in Ollama's loaded list has an unknown peak, so the first request for it unloads everything else. Listing the models you use avoids this.
+- A request for a model name that does not exist (a typo, or a model not pulled) creates a unit and can evict idle models before Ollama answers 404.
+- With pinned services, a request that could never fit next to them is not rejected at once: it waits at the head of the queue, blocks the requests behind it, and ends in a 503 at `queue_timeout`.
+- The `Retry-After` on a 503 is the service's `queue_timeout`, not an estimate from recent job times.
+- The `systemd` driver needs gpusched on the host, and ``command` services have their VRAM counted as foreign (see the driver table).

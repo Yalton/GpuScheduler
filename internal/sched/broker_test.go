@@ -282,8 +282,11 @@ func TestBrokerQueueTimeout(t *testing.T) {
 }
 
 func TestBrokerNeverFits(t *testing.T) {
-	e := newBrokerEnv(t, nil)
-	e.b.SetLearnedPeak("wan", 24000)
+	e := newBrokerEnv(t, func(u *UnitConfig) {
+		if u.Name == "wan" {
+			u.VRAMMiB = 24100 // above total − reserve_mib
+		}
+	})
 	_, err := e.b.Admit(context.Background(), Request{Service: "wan"})
 	var rej *Rejection
 	if !errors.As(err, &rej) || rej.Status != http.StatusInsufficientStorage {

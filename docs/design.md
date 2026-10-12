@@ -228,8 +228,12 @@ If X does not fit:
   straight through. Sending several concurrent requests to one loaded service
   is the service's own business (Whisper batches, ComfyUI queues jobs).
 
-**Requests that can never fit** (`peak(X) > total − reserve_mib − foreign`)
-are answered `507` at once, with the numbers in the body.
+**Requests that can never fit** (`vram_mib(X) > total − reserve_mib`) are
+answered `507` at once, with the numbers in the body. A peak that is only
+above the current `total − reserve_mib − foreign` is capped there: the unit
+waits for the whole GPU, because foreign VRAM moves (on mlbox an Ollama
+runner holds about 450 MiB more than `/api/ps` reports, which counts as
+foreign until the model unloads).
 
 **Idle stop.** An idle service is stopped after `idle_stop_after` even if no
 other service needs the room. This matches Sablier's 30 minutes today. Set it
@@ -287,18 +291,24 @@ The plan:
 
 ## 9. Deployment on mlbox
 
-1. Run gpusched as a container on `sablier-net` (renamed later), with the
-   Docker socket, NVML, the config in `deploy/mlbox/gpusched.yaml`, and host
+1. Run gpusched as a container on `sablier-net` (renamed later), with
+   `--pid=host` (NVML reports host PIDs; gpusched-5e8), the Docker socket,
+   NVML, the config in `deploy/mlbox/gpusched.yaml`, and host
    networking or published ports for each service's current port.
 2. Remove the Traefik routers and Sablier middlewares for the six GPU
    services, so gpusched takes over ports 8001, 8880, 7860, 8188, 8002 and
-   8060. Sablier and Traefik stay up for anything that is not on the GPU.
-3. Ollama: move it to `127.0.0.1:11435` and point gpusched's `:11434` at it.
+   8060. On mlbox Traefik and Sablier served nothing else, so both are
+   stopped (Sablier would otherwise stop containers gpusched manages).
+3. Ollama: join it to `sablier-net`, move its host port to `127.0.0.1:11437`
+   (11435 is taken by localai-compat on mlbox), and point gpusched's `:11434`
+   at `ollama-ollama-1:11434`.
    The Ancilla gateway is left alone: its config does not change, and it
    keeps `:11436`, its tokens, and its upstream `127.0.0.1:11434`. That
    address now reaches gpusched instead of Ollama directly.
-4. Rollback: stop gpusched and restore the previous Traefik `dynamic.yml` and
-   the Ollama port. Nothing in the services themselves changes.
+4. Rollback: `deploy/mlbox/rollback.sh` stops gpusched, restores the
+   backed-up Traefik, Sablier and Ollama files and recreates those
+   containers. Nothing in the services themselves changes. See
+   `deploy/mlbox/README.md`.
 
 Check during rollout: Ancilla's gate opens only when Ollama has no model
 loaded, and behind gpusched it will see models come and go as gpusched
@@ -322,6 +332,7 @@ cp examples/single-gpu.yaml gpusched.yaml
 
 # 2. Run it
 docker run -d --name gpusched --gpus all \
+  --pid=host \
   -v /var/run/docker.sock:/var/run/docker.sock \
   -v $PWD/gpusched.yaml:/etc/gpusched.yaml \
   -v gpusched-state:/var/lib/gpusched \

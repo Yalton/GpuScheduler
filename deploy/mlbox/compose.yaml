@@ -1,0 +1,45 @@
+# gpusched on mlbox. Install: copy this file and gpusched.yaml to
+# ~/Documents/Docker/gpusched/ on mlbox, then `docker compose up -d` there.
+# See deploy/mlbox/README.md for the full switch and the rollback.
+name: gpusched
+
+services:
+  gpusched:
+    # Built in this repo (HEAD fc99e25 plus the rollout fixes of gpusched-72u.9)
+    # and shipped with docker save | docker load.
+    # Set GPUSCHED_IMAGE in .env next to this file to switch versions.
+    image: ${GPUSCHED_IMAGE:-gpusched:fc99e25-rollout}
+    container_name: gpusched
+    restart: unless-stopped
+    # NVML reports host PIDs; attribution reads /proc/<pid>/cgroup
+    # (gpusched-5e8). Without this every process counts as foreign.
+    pid: host
+    gpus: all
+    environment:
+      - NVIDIA_DRIVER_CAPABILITIES=utility
+    command: ["--config", "/etc/gpusched.yaml"]
+    ports:
+      - "8001:8001"     # whisper
+      - "8880:8880"     # kokoro
+      - "8060:8060"     # speaker
+      - "7860:7860"     # a1111
+      - "8188:8188"     # comfyui
+      - "8002:8002"     # acestep
+      - "11434:11434"   # ollama
+      - "127.0.0.1:9400:9400"   # admin: /status, /metrics, start/unload
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./gpusched.yaml:/etc/gpusched.yaml:ro
+      - gpusched-state:/var/lib/gpusched
+    networks:
+      - sablier-net
+    logging:
+      driver: json-file
+      options: { max-size: "20m", max-file: "5" }
+
+volumes:
+  gpusched-state:
+
+networks:
+  sablier-net:
+    external: true
