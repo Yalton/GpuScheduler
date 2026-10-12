@@ -1,0 +1,7 @@
+# gpusched investigation: samples per-process VRAM use. Remove after analysis.
+[Unit]
+Description=Sample per-process GPU VRAM use (gpusched)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/gpu-vram-log

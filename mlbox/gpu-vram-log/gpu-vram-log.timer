@@ -1,0 +1,11 @@
+# gpusched investigation: samples per-process VRAM use. Remove after analysis.
+[Unit]
+Description=Sample per-process GPU VRAM use every 30 s (gpusched)
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=30s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

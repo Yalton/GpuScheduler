@@ -1,0 +1,58 @@
+---
+# Install the gpusched VRAM logger on mlbox (bead gpusched-4xl).
+#
+# Copies gpu-vram-log and its systemd timer, which appends per-process VRAM
+# rows to /var/log/gpu-vram/YYYY-MM-DD.csv every 30 s. Read-only on the GPU.
+#
+# USAGE (from ansibleBox, with this directory copied next to the playbook)
+#   ansible-playbook -i inventory.ini gpu-vram-log.yml
+#   ansible-playbook -i inventory.ini gpu-vram-log.yml -e state=absent   # remove
+- name: GPU VRAM logger
+  hosts: mlbox.lan
+  become: true
+  gather_facts: false
+
+  vars:
+    state: present
+
+  tasks:
+    - name: Install script
+      ansible.builtin.copy:
+        src: gpu-vram-log
+        dest: /usr/local/sbin/gpu-vram-log
+        mode: "0755"
+      when: state == 'present'
+
+    - name: Install units
+      ansible.builtin.copy:
+        src: "{{ item }}"
+        dest: "/etc/systemd/system/{{ item }}"
+        mode: "0644"
+      loop: [gpu-vram-log.service, gpu-vram-log.timer]
+      when: state == 'present'
+
+    - name: Enable timer
+      ansible.builtin.systemd:
+        name: gpu-vram-log.timer
+        enabled: true
+        state: started
+        daemon_reload: true
+      when: state == 'present'
+
+    - name: Stop timer
+      ansible.builtin.systemd:
+        name: gpu-vram-log.timer
+        enabled: false
+        state: stopped
+      failed_when: false
+      when: state == 'absent'
+
+    - name: Remove files
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /usr/local/sbin/gpu-vram-log
+        - /etc/systemd/system/gpu-vram-log.service
+        - /etc/systemd/system/gpu-vram-log.timer
+      when: state == 'absent'
