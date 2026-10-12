@@ -81,7 +81,9 @@ services:
     # container: attribution hint only (gpusched-nqb). The Ollama process's
     # VRAM beyond its models' size_vram (about 450 MiB per runner) then counts
     # on the pinned ollama unit instead of foreign. Never started or stopped.
-    lifecycle: { driver: none, container: ollama-ollama-1 }
+    # The attribution hint (container: ollama-ollama-1) is off until
+    # gpusched-3rl is fixed: with it, evicting an Ollama model got 507.
+    lifecycle: { driver: none }
     priority: interactive
     queue_timeout: 120s
     busy: { grace: 10s }      # applies to every model unit too
