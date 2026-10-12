@@ -19,9 +19,12 @@
 #   compose plugin for the compose driver; mount the compose project
 #   directories at the same paths as on the host, so lifecycle.file and the
 #   compose labels match.
-# - The systemd driver does not work from inside this container (no systemctl
-#   talking to the host's systemd); run gpusched on the host for systemd
-#   services. The command driver runs its commands inside the container.
+# - The systemd driver does not work from inside this container (systemctl is
+#   not installed and cannot reach the host's systemd; `systemctl --user`
+#   needs the user's session bus): run gpusched on the host for systemd
+#   services. gpusched exits at startup with an error if it detects this
+#   combination. The command driver runs its commands inside the container;
+#   set lifecycle.pidfile so the service's VRAM is attributed to it.
 #
 # Config: /etc/gpusched.yaml. State (learned footprints): /var/lib/gpusched.
 

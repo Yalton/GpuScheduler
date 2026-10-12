@@ -139,6 +139,7 @@ func New(cfg *config.Config, deps Deps) (*App, error) {
 			a.cancel()
 			return nil, err
 		}
+		drv = a.attribute(svc, drv)
 		c := &control{a: a, svc: svc, drv: drv}
 		a.controls[name] = c
 		ctls[name] = c

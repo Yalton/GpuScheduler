@@ -12,7 +12,10 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"os/exec"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"text/template"
@@ -76,7 +79,7 @@ func New(svc *config.Service, opts ...Option) (Driver, error) {
 	case "systemd":
 		return &systemdDriver{unit: l.Unit, user: l.User, run: o.runner}, nil
 	case "command":
-		return &commandDriver{start: l.Start, stop: l.Stop, run: o.runner}, nil
+		return &commandDriver{start: l.Start, stop: l.Stop, pidfile: l.Pidfile, run: o.runner}, nil
 	case "none":
 		return noneDriver{}, nil
 	}
@@ -157,20 +160,77 @@ func (d *systemdDriver) IsRunning(ctx context.Context) (bool, error) {
 
 // command
 
-// commandDriver has no status query, so IsRunning reports whether the last
-// Start succeeded and no Stop has succeeded since.
+// pidWait and pidPoll bound how long Start waits for the pidfile to appear
+// (the start command may daemonize and write it a moment later).
+var (
+	pidWait = 10 * time.Second
+	pidPoll = 100 * time.Millisecond
+)
+
+// procRoot is where /proc is read from (tests point it at a fixture).
+var procRoot = "/proc"
+
+// RootPIDer is implemented by drivers that know the PID of the service's root
+// process, so VRAM can be attributed to it.
+type RootPIDer interface {
+	// RootPID returns the live root PID, or 0 if there is none.
+	RootPID() int
+}
+
+// commandDriver has no status query of its own. With a pidfile, IsRunning
+// asks whether the PID in it is alive; without one it reports whether the
+// last Start succeeded and no Stop has succeeded since.
 type commandDriver struct {
-	start, stop string
-	run         Runner
-	running     atomic.Bool
+	start, stop, pidfile string
+	run                  Runner
+	running              atomic.Bool
 }
 
 func (d *commandDriver) Start(ctx context.Context) error {
+	if d.pidfile != "" {
+		// A stale pidfile would be read as the new process's PID.
+		if err := os.Remove(d.pidfile); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("remove stale pidfile: %w", err)
+		}
+	}
 	if err := runCheck(ctx, d.run, "sh", "-c", d.start); err != nil {
 		return err
 	}
 	d.running.Store(true)
+	if d.pidfile == "" {
+		return nil
+	}
+	deadline := time.Now().Add(pidWait)
+	for d.RootPID() == 0 {
+		if time.Now().After(deadline) {
+			return fmt.Errorf("start command ran but pidfile %s has no live PID after %s", d.pidfile, pidWait)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(pidPoll):
+		}
+	}
 	return nil
+}
+
+// RootPID reads the pidfile and returns its PID if /proc/<pid> exists, else 0.
+func (d *commandDriver) RootPID() int {
+	if d.pidfile == "" {
+		return 0
+	}
+	b, err := os.ReadFile(d.pidfile)
+	if err != nil {
+		return 0
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil || pid <= 0 {
+		return 0
+	}
+	if _, err := os.Stat(filepath.Join(procRoot, strconv.Itoa(pid))); err != nil {
+		return 0
+	}
+	return pid
 }
 
 func (d *commandDriver) Stop(ctx context.Context) error {
@@ -181,7 +241,12 @@ func (d *commandDriver) Stop(ctx context.Context) error {
 	return nil
 }
 
-func (d *commandDriver) IsRunning(context.Context) (bool, error) { return d.running.Load(), nil }
+func (d *commandDriver) IsRunning(context.Context) (bool, error) {
+	if d.pidfile != "" {
+		return d.RootPID() != 0, nil
+	}
+	return d.running.Load(), nil
+}
 
 func runCheck(ctx context.Context, r Runner, name string, args ...string) error {
 	out, err := r.Run(ctx, name, args...)
