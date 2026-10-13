@@ -192,8 +192,20 @@ type Models struct {
 	// through to the server unreserved (it answers 404), and a model never
 	// loaded before gets a first peak estimate from its file size
 	// (gpusched-741, gpusched-wxt).
-	Tags    string         `yaml:"tags"`
-	VRAMMiB map[string]int `yaml:"vram_mib"`
+	Tags string `yaml:"tags"`
+	// Show is the path of the server's model details in Ollama's /api/show
+	// shape (POST {"model": name}; "parameters", "model_info"). With it and
+	// Tags, the first estimate of a model never loaded adds the KV cache for
+	// the context the server will use to the file size (gpusched-c8d).
+	Show string `yaml:"show"`
+	// ContextLength is the server's default context in tokens (Ollama's
+	// OLLAMA_CONTEXT_LENGTH, or what it picks for the GPU), for the Show
+	// estimate of a model whose parameters set no num_ctx. 0: unknown.
+	ContextLength int `yaml:"context_length"`
+	// KVCacheType is the server's KV cache type for the Show estimate
+	// (OLLAMA_KV_CACHE_TYPE): f16 (default), q8_0 or q4_0.
+	KVCacheType string         `yaml:"kv_cache_type"`
+	VRAMMiB     map[string]int `yaml:"vram_mib"`
 }
 
 type Loaded struct {
@@ -390,6 +402,20 @@ func (c *Config) validate() error {
 			}
 			if m.Tags != "" && !strings.HasPrefix(m.Tags, "/") {
 				fail("%s.models.tags: must start with /", at)
+			}
+			if m.Show != "" && !strings.HasPrefix(m.Show, "/") {
+				fail("%s.models.show: must start with /", at)
+			}
+			if m.Show != "" && m.Tags == "" {
+				fail("%s.models.show: needs models.tags (the file size)", at)
+			}
+			if m.ContextLength < 0 {
+				fail("%s.models.context_length: must not be negative", at)
+			}
+			switch m.KVCacheType {
+			case "", "f16", "q8_0", "q4_0":
+			default:
+				fail("%s.models.kv_cache_type: %q: want f16, q8_0 or q4_0", at, m.KVCacheType)
 			}
 			if m.Loaded != nil {
 				if err := m.Loaded.Probe.validate(); err != nil {

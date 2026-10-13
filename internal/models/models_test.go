@@ -33,6 +33,12 @@ type fakeOllama struct {
 	hidden map[string]bool // loaded but not listed by /api/ps yet (still loading)
 	block  map[string]chan struct{}
 	tagsN  int // /api/tags calls
+	// show is the /api/show reply by model (default: no model_info);
+	// showDown makes /api/show answer 500. tagBytes overrides a model's
+	// /api/tags file size.
+	show     map[string][]byte
+	showDown bool
+	tagBytes map[string]int64
 }
 
 func newFakeOllama(t *testing.T, sizes map[string]int, loaded ...string) (*fakeOllama, *httptest.Server) {
@@ -79,7 +85,11 @@ func (f *fakeOllama) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			Models []m `json:"models"`
 		}{Models: []m{}}
 		for n, mib := range f.sizes {
-			out.Models = append(out.Models, m{Name: n, Model: n, Size: int64(mib) << 20 * 3 / 4})
+			size := int64(mib) << 20 * 3 / 4
+			if b, ok := f.tagBytes[n]; ok {
+				size = b
+			}
+			out.Models = append(out.Models, m{Name: n, Model: n, Size: size})
 		}
 		_ = json.NewEncoder(w).Encode(out)
 		return
@@ -111,6 +121,14 @@ func (f *fakeOllama) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.URL.Path == "/api/show" {
+		if f.showDown {
+			http.Error(w, "down", http.StatusInternalServerError)
+			return
+		}
+		if b, ok := f.show[name]; ok {
+			_, _ = w.Write(b)
+			return
+		}
 		fmt.Fprintf(w, `{"details":{"format":"gguf"},"model_info":{}}`)
 		return
 	}

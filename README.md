@@ -139,7 +139,10 @@ For a server that hosts several models, set `lifecycle: { driver: none }` and a 
 | `key` | Where the model name is in the request: `json:<jq path>`, for example `json:.model` |
 | `unload` | HTTP action that unloads one model; `{{.Model}}` is replaced by the name |
 | `loaded.probe` | `path` and `expr` (and optional `interval`, default `5s`); the expression returns the list of loaded model names. For Ollama, `/api/ps` with `[.models[].name]` |
-| `tags` | Optional path of the installed-model list, for Ollama `/api/tags`. With it, a request for a model that is not installed (a typo, or not pulled) gets no unit and goes straight to the server with no reservation, so Ollama answers 404 at once; and a model never loaded before starts from an estimate of its peak (file size plus 20%, plus 1 GiB) instead of the whole GPU. The list is cached and fetched again on a miss, at most every 2 s |
+| `tags` | Optional path of the installed-model list, for Ollama `/api/tags`. With it, a request for a model that is not installed (a typo, or not pulled) gets no unit and goes straight to the server with no reservation, so Ollama answers 404 at once; and a model never loaded before starts from an estimate of its peak (file size plus 20%, plus 1 GiB, or better with `show`) instead of the whole GPU. The list is cached and fetched again on a miss, at most every 2 s |
+| `show` | Optional path of the model details, for Ollama `/api/show` (needs `tags`). The estimate for a model never loaded is then its file size plus its KV cache, computed from the architecture in `model_info` (layers, KV heads, key and value lengths) for the context Ollama will use: the model's `num_ctx` parameter, else `context_length`, else the model's own context length capped at 32768. It falls back to the `tags` formula when the reply lacks those fields |
+| `context_length` | The server's default context in tokens, for `show`: `OLLAMA_CONTEXT_LENGTH` if set, else what Ollama picks for the GPU (32768 on a 24 GB card with Ollama 0.32; the runner log prints `n_ctx`). With `OLLAMA_NUM_PARALLEL` above 1, multiply by it. Default 0 (unknown) |
+| `kv_cache_type` | `OLLAMA_KV_CACHE_TYPE`, for `show`: `f16` (default), `q8_0` or `q4_0` |
 | `vram_mib` | Map of model name to its peak MiB |
 
 ```yaml
@@ -152,12 +155,14 @@ ollama:
     unload: { http: { method: POST, path: /api/generate, body: '{"model":"{{.Model}}","keep_alive":0}' } }
     loaded: { probe: { path: /api/ps, expr: '[.models[].name]' } }
     tags: /api/tags
+    show: /api/show
+    context_length: 32768
     vram_mib: { "qwen3:14b": 14400 }
 ```
 
 Move Ollama itself to the `upstream` port so gpusched can take over the port clients already use.
 
-Each loaded model's VRAM is the `size_vram` that `/api/ps` reports, and that size is also the model's learned peak until footprint learning has more. With the attribution hint, what the Ollama process holds beyond its models (a CUDA context per runner, about 450 MiB on mlbox) stays on the `ollama` unit; without it, it counts as foreign. While a model is loading and `/api/ps` does not list it yet, the VRAM the server gained since its start is counted on that model, and gpusched polls `/api/ps` every second, and right after each model request, until it is listed.
+Each loaded model's VRAM is the `size_vram` that `/api/ps` reports, and that size is also the model's learned peak until footprint learning has more. With the attribution hint, what the Ollama process holds beyond its models (a CUDA context per runner, about 450 MiB on mlbox) stays on the `ollama` unit; without it, it counts as foreign. While a model is loading and `/api/ps` does not list it yet, the VRAM the server gained since its start is counted on that model, and gpusched polls `/api/ps` every second, and right after each model request, until it is listed. That growth only counts for admission: a model's learned peak comes from its `size_vram` alone, and the `ollama` unit learns nothing while a model loads or while a model that `/api/ps` stopped listing may still hold its memory, so neither takes in a runner's CUDA context or a model Ollama is swapping out.
 
 ## Flags
 
@@ -193,6 +198,6 @@ A request is admitted when the service's expected peak minus what it already hol
 ## Known limitations
 
 - A service with `driver: none` and no attribution hint (`container` or `unit`) has its process VRAM counted as foreign. Without a `models` block (a single-model vLLM, say), it is then counted again as its own reservation while busy.
-- Without `models.tags`, a model that is not in `models.vram_mib` and has not been seen in Ollama's loaded list has an unknown peak, so the first request for it unloads everything else; and a request for a model that does not exist creates a unit and can evict idle models before Ollama answers 404. With `models.tags`, the estimate for a model never loaded is only a guess: a long context can need more (qwen3:14b: estimate 11640 MiB, real 13708 at ctx 32768).
+- Without `models.tags`, a model that is not in `models.vram_mib` and has not been seen in Ollama's loaded list has an unknown peak, so the first request for it unloads everything else; and a request for a model that does not exist creates a unit and can evict idle models before Ollama answers 404. With `models.tags` alone, the estimate for a model never loaded is only a guess: a long context can need more (qwen3:14b: estimate 11640 MiB, real 13708 at ctx 32768). With `models.show` it counts the KV cache (qwen3:14b: 13967), but it assumes one parallel slot and full attention on every layer (sliding-window models come out high), and it is only as right as `context_length`.
 - A service whose `busy.probe` stops answering after a request was admitted stays busy (never evicted or idle-stopped) until the probe answers again or the service stops. An open WebSocket admitted to it counts as such a request.
 - The `systemd` driver needs gpusched on the host, and `command` services without a `pidfile` have their VRAM counted as foreign (see the driver table).

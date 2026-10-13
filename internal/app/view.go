@@ -22,12 +22,13 @@ type view struct {
 	mu      sync.Mutex
 	base    sched.VRAMSnapshot
 	merged  sched.VRAMSnapshot
-	samples uint64        // NVML samples seen
-	changed chan struct{} // closed and replaced on every update
+	learn   map[string]int // per-unit VRAM footprint learning may record
+	samples uint64         // NVML samples seen
+	changed chan struct{}  // closed and replaced on every update
 }
 
 func newView(trackers []*models.Tracker) *view {
-	return &view{trackers: trackers, changed: make(chan struct{}), merged: sched.VRAMSnapshot{UsedMiB: map[string]int{}}}
+	return &view{trackers: trackers, changed: make(chan struct{}), merged: sched.VRAMSnapshot{UsedMiB: map[string]int{}}, learn: map[string]int{}}
 }
 
 // Snapshot implements sched.VRAMView. The maps are never modified after
@@ -38,11 +39,21 @@ func (v *view) Snapshot() sched.VRAMSnapshot {
 	return v.merged
 }
 
+// Learnable is the per-unit VRAM of the latest snapshot that footprint
+// learning may record: the merged snapshot, with each models service's units
+// as models.Tracker.ForLearning leaves them (gpusched-m83). The map is never
+// modified after it is published.
+func (v *view) Learnable() map[string]int {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.learn
+}
+
 // setSample publishes a new NVML-based snapshot.
 func (v *view) setSample(base sched.VRAMSnapshot) {
-	merged := v.merge(base)
+	merged, learn := v.merge(base)
 	v.mu.Lock()
-	v.base, v.merged = base, merged
+	v.base, v.merged, v.learn = base, merged, learn
 	v.samples++
 	v.notifyLocked()
 	v.mu.Unlock()
@@ -53,16 +64,18 @@ func (v *view) remerge() {
 	v.mu.Lock()
 	base, n := v.base, v.samples
 	v.mu.Unlock()
-	merged := v.merge(base)
+	merged, learn := v.merge(base)
 	v.mu.Lock()
 	if v.samples == n { // else a newer sample already merged fresher data
-		v.merged = merged
+		v.merged, v.learn = merged, learn
 		v.notifyLocked()
 	}
 	v.mu.Unlock()
 }
 
-func (v *view) merge(s sched.VRAMSnapshot) sched.VRAMSnapshot {
+// merge returns the merged snapshot and the per-unit VRAM that learning may
+// record from it.
+func (v *view) merge(s sched.VRAMSnapshot) (sched.VRAMSnapshot, map[string]int) {
 	s.UsedMiB = maps.Clone(s.UsedMiB)
 	if s.UsedMiB == nil {
 		s.UsedMiB = map[string]int{}
@@ -70,7 +83,11 @@ func (v *view) merge(s sched.VRAMSnapshot) sched.VRAMSnapshot {
 	for _, t := range v.trackers {
 		s = t.Attribute(s)
 	}
-	return s
+	learn := maps.Clone(s.UsedMiB)
+	for _, t := range v.trackers {
+		t.ForLearning(learn)
+	}
+	return s, learn
 }
 
 func (v *view) notifyLocked() {

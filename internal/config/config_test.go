@@ -128,6 +128,10 @@ services:
 		{"none hint user without unit", "services:\n  a: {listen: ':1', upstream: 'http://a:1', lifecycle: {driver: none, user: true}}\n", "user needs unit"},
 		{"none with start", "services:\n  a: {listen: ':1', upstream: 'http://a:1', lifecycle: {driver: none, start: s}}\n", "only container or unit"},
 		{"models tags path", "services:\n  a: {listen: ':1', upstream: 'http://a:1', lifecycle: {driver: none}, models: {key: json:.model, unload: {http: {path: /x}}, tags: api/tags}}\n", "models.tags: must start with /"},
+		{"models show path", "services:\n  a: {listen: ':1', upstream: 'http://a:1', lifecycle: {driver: none}, models: {key: json:.model, unload: {http: {path: /x}}, tags: /api/tags, show: api/show}}\n", "models.show: must start with /"},
+		{"models show without tags", "services:\n  a: {listen: ':1', upstream: 'http://a:1', lifecycle: {driver: none}, models: {key: json:.model, unload: {http: {path: /x}}, show: /api/show}}\n", "models.show: needs models.tags"},
+		{"models context length", "services:\n  a: {listen: ':1', upstream: 'http://a:1', lifecycle: {driver: none}, models: {key: json:.model, unload: {http: {path: /x}}, context_length: -1}}\n", "models.context_length: must not be negative"},
+		{"models kv cache type", "services:\n  a: {listen: ':1', upstream: 'http://a:1', lifecycle: {driver: none}, models: {key: json:.model, unload: {http: {path: /x}}, kv_cache_type: q5_1}}\n", "models.kv_cache_type"},
 		{"passthrough unknown key", svc + "    passthrough: [{prefix: /x}]\n", "field prefix not found"},
 	}
 	for _, tt := range tests {
@@ -150,7 +154,7 @@ services:
     listen: ":1"
     upstream: "http://a:1"
     lifecycle: { driver: none, container: ollama-ollama-1 }
-    models: { key: json:.model, unload: {http: {path: /x}}, tags: /api/tags }
+    models: { key: json:.model, unload: {http: {path: /x}}, tags: /api/tags, show: /api/show, context_length: 32768, kv_cache_type: q8_0 }
   vllm:
     listen: ":2"
     upstream: "http://a:2"
@@ -167,6 +171,9 @@ services:
 	}
 	if got := c.Services["ollama"].Models.Tags; got != "/api/tags" {
 		t.Errorf("models.tags = %q", got)
+	}
+	if m := c.Services["ollama"].Models; m.Show != "/api/show" || m.ContextLength != 32768 || m.KVCacheType != "q8_0" {
+		t.Errorf("models show %q, context_length %d, kv_cache_type %q", m.Show, m.ContextLength, m.KVCacheType)
 	}
 }
 
