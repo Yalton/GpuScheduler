@@ -97,9 +97,14 @@ services:
       unload: { http: { method: POST, path: /api/generate, body: '{"model":"{{.Model}}","keep_alive":0}' } }
       loaded: { probe: { path: /api/ps, expr: '[.models[].name]' } }
       # A model that is not installed passes through unreserved (Ollama 404s);
-      # a never-loaded one starts from its file size + 20% + 1 GiB
-      # (gpusched-741, gpusched-wxt). muse-glimmer below is checked too.
+      # a never-loaded one starts from its file size plus the KV cache for
+      # its context, from /api/show (gpusched-741, gpusched-wxt, gpusched-c8d).
+      # muse-glimmer below is checked too.
       tags: /api/tags
+      show: /api/show
+      # No OLLAMA_CONTEXT_LENGTH in the container: Ollama 0.32 picks 32768 on
+      # this 24 GB GPU (runner log: n_ctx = 32768 for qwen3:14b).
+      context_length: 32768
       vram_mib:
         "qwen3:14b": 14400              # 14328 at ctx 32768
         "mxbai-embed-large:latest": 1100  # 1020

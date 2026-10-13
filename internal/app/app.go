@@ -122,6 +122,9 @@ func New(cfg *config.Config, deps Deps) (*App, error) {
 			OnPoll: func(l models.Loaded) {
 				a.seedLoaded(name, l)
 				a.view.remerge()
+				// A model's size_vram is what it learns from (gpusched-m83):
+				// record it now, not only at the next NVML sample.
+				a.learner.Observe(l.At, a.view.Learnable())
 				a.broker.Refresh()
 			},
 			OnUnit: a.seedEstimate,
@@ -271,7 +274,7 @@ func (a *App) onSample(smp gpu.Sample) {
 		a.log.Debug("attribution incomplete", "err", at.Err)
 	}
 	a.view.setSample(sched.VRAMSnapshot{TotalMiB: smp.Memory.TotalMiB, ForeignMiB: at.ForeignMiB, UsedMiB: at.ServiceMiB})
-	a.learner.Observe(smp.Time, a.view.Snapshot().UsedMiB)
+	a.learner.Observe(smp.Time, a.view.Learnable())
 	a.broker.Refresh()
 }
 

@@ -144,6 +144,8 @@ services:
       unload: { http: { method: POST, path: /api/generate, body: '{"model":"{{.Model}}","keep_alive":0}' } }
       loaded: { probe: { path: /api/ps, expr: '[.models[].name]' } }
       tags: /api/tags                   # installed models: typo check, first estimate
+      show: /api/show                   # first estimate counts the KV cache (section 6)
+      context_length: 32768             # Ollama's default context on this GPU
       vram_mib: { "qwen3:14b": 14400, "mxbai-embed-large": 1100 }
 ```
 
@@ -321,7 +323,9 @@ X)` (gpusched-3is). A pinned unit counts there at most at its own peak,
 On mlbox, `/api/ps` stops listing an unloaded Ollama model about a second
 before its runner frees the memory, and with the attribution hint that memory
 sits on the pinned ollama unit meanwhile (gpusched-3rl); normal headroom
-still counts all of it, so the request just waits that second. Queued
+still counts all of it, so the request just waits that second. The ollama
+unit's own learned peak never takes that memory in (section 6), so the cap
+stays at its runner overhead. Queued
 requests are re-checked on every evaluation and get the same `507` when
 pinned usage grows, instead of blocking the queue until their timeout, but
 only once the condition has held for 5 s (`NeverFitsHold`) with no unload in
@@ -376,10 +380,37 @@ ready. A start failure answers `502` and releases the reservation.
 - Ollama models are seeded before any job is learned (gpusched-wxt): a model's
   learned peak is at least the largest `size_vram` `/api/ps` has reported for
   it. A model never loaded and not in `vram_mib` starts, with `models.tags`,
-  from an estimate: its file size plus 20%, plus 1 GiB for the context. The
-  estimate is replaced by `size_vram` once the model is listed, even if lower.
-  It can be low for long contexts (qwen3:14b: 11640 estimated, 13708 real at
-  ctx 32768), so list models you use in `vram_mib`.
+  from an estimate. The estimate is replaced by `size_vram` once the model is
+  listed, even if lower.
+- With `models.show` (gpusched-c8d) the estimate is the weights file plus the
+  KV cache: `block_count × context × head_count_kv × (key_length +
+  value_length)` elements of 2 bytes (f16; `models.kv_cache_type` q8_0 or
+  q4_0 store 32 in 34 or 18 bytes), from `model_info` in `/api/show`.
+  `head_count_kv` defaults to `head_count`, and the key and value lengths to
+  `embedding_length / head_count`. A non-causal model (`attention.causal`
+  false: BERT embedders) has no KV cache. The context is the model's
+  `num_ctx` parameter, else `models.context_length` (the server's default),
+  else the model's `context_length` capped at 32768, and never above the
+  model's `context_length` (Ollama caps it there). The fixed overhead is 0:
+  calibrated on mlbox, the file's tensors that the runner keeps in host
+  memory (qwen3:14b 417 MiB, mxbai-embed-large 61) already cover its CUDA
+  compute buffer (328 and 13). qwen3:14b comes out at 13967 MiB (`size_vram`
+  13708 at ctx 32768), mxbai-embed-large at 639 (about 590). If the reply
+  lacks these fields, or `/api/show` fails, the estimate is the file size
+  plus 20%, plus 1 GiB, which is low for long contexts (qwen3:14b: 11640).
+  It assumes one parallel slot. List models you use in `vram_mib` anyway.
+- A model's learned peak is learned from its `size_vram` alone, recorded at
+  each NVML sample and each `/api/ps` poll while it is listed (gpusched-m83).
+  While it loads, what Attribute moves onto it (the server's growth since its
+  start) counts for admission only: that growth includes the runner's CUDA
+  context, and, when Ollama swaps another model out for it
+  (`OLLAMA_MAX_LOADED_MODELS=1`), that model's memory, which lingers about a
+  second after `/api/ps` drops it. The models service's own unit learns
+  nothing while a model loads, or while a model that `/api/ps` stopped
+  listing may still hold memory: until the server's remainder (service unit
+  plus foreign, after the listed models) is back within 256 MiB of what it
+  was with the model listed, or `start_timeout` has passed. So its learned
+  peak is the runners' overhead, not a departing model's memory.
 - Learned values are saved to the state file and shown at `/status`. Nobody
   has to hand-measure a table like the one in section 1.
 - If a job goes past its reservation and the GPU runs low, gpusched only logs

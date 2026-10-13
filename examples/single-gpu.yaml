@@ -74,8 +74,11 @@ services:
       unload: { http: { method: POST, path: /api/generate, body: '{"model":"{{.Model}}","keep_alive":0}' } }
       loaded: { probe: { path: /api/ps, expr: '[.models[].name]' } }
       # Installed models: a typo gets a 404 without clearing the GPU, and a
-      # model never loaded starts from its file size + 20% + 1 GiB.
+      # model never loaded starts from its file size plus the KV cache for
+      # its context (/api/show; file size + 20% + 1 GiB without it).
       tags: /api/tags
+      show: /api/show
+      context_length: 32768   # OLLAMA_CONTEXT_LENGTH, or n_ctx in the runner log
       # Models not listed here start from that estimate (or, without tags,
       # an unknown peak, which unloads everything else before the first
       # request). List the ones you use.

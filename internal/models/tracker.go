@@ -28,7 +28,8 @@ const DefaultMaxUnits = 256
 // EstimateMiB is the first peak estimate of a model that has never been
 // loaded, from its file size in /api/tags: the weights plus 20%, plus 1 GiB
 // for the context (gpusched-wxt). It is replaced by the model's size_vram as
-// soon as /api/ps lists it.
+// soon as /api/ps lists it. With models.show, EstimateFromShow is used
+// instead when the reply has the model's architecture (gpusched-c8d).
 func EstimateMiB(fileBytes int64) int {
 	if fileBytes <= 0 {
 		return 0
@@ -103,9 +104,14 @@ type Tracker struct {
 	// listed model (left on the service unit or in foreign). A start records
 	// it, so that growth past it while the model loads is the model's
 	// (gpusched-3ab).
-	rest   int
-	tags   map[string]int64 // installed models (models.tags) -> file bytes
-	tagsAt time.Time        // when tags was fetched
+	rest int
+	// departed are models the probe stopped listing whose memory may still
+	// be held (Ollama drops a model from /api/ps about a second before its
+	// runner frees it). While any is unsettled, the service unit is not
+	// learned from (gpusched-m83).
+	departed map[string]departure
+	tags     map[string]int64 // installed models (models.tags) -> file bytes
+	tagsAt   time.Time        // when tags was fetched
 
 	addMu  sync.Mutex    // one unit added at a time; see ensure
 	tagsMu sync.Mutex    // one models.tags fetch at a time; taken before mu
@@ -116,6 +122,13 @@ type Tracker struct {
 type expectedAt struct {
 	at   time.Time
 	base int // Tracker.rest at the start
+}
+
+// departure is a model that the probe listed and then no longer did.
+type departure struct {
+	at   time.Time
+	mib  int // its last size_vram
+	base int // Tracker.rest while it was still listed
 }
 
 // New builds a Tracker for svc, which must have a models block. Units for the
@@ -129,7 +142,7 @@ func New(svc *config.Service, opt Options) (*Tracker, error) {
 	if err != nil {
 		return nil, fmt.Errorf("service %s: %w", svc.Name, err)
 	}
-	t := &Tracker{svc: svc, ex: ex, known: map[string]bool{}, expected: map[string]expectedAt{}, kick: make(chan struct{}, 1)}
+	t := &Tracker{svc: svc, ex: ex, known: map[string]bool{}, expected: map[string]expectedAt{}, departed: map[string]departure{}, kick: make(chan struct{}, 1)}
 	if l := svc.Models.Loaded; l != nil {
 		q, err := gojq.Parse(l.Probe.Expr)
 		if err != nil {
@@ -220,7 +233,7 @@ func (t *Tracker) Lookup(r *http.Request) (model string, unknown bool) {
 		t.opt.Log.Info("model not installed: passing the request through unreserved", "model", name)
 		return "", true
 	}
-	return t.ensure(name), false
+	return t.ensureEstimated(r.Context(), name, true), false
 }
 
 // installed reports whether name is loaded now or is in models.tags. A model
@@ -314,9 +327,55 @@ func (t *Tracker) fetchTags(ctx context.Context) (map[string]int64, error) {
 	return out, nil
 }
 
+// fetchShow posts {"model": name} to models.show and returns the reply.
+func (t *Tracker) fetchShow(ctx context.Context, name string) ([]byte, error) {
+	body, err := json.Marshal(map[string]string{"model": name})
+	if err != nil {
+		return nil, err
+	}
+	target := strings.TrimRight(t.svc.Upstream, "/") + t.svc.Models.Show
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, strings.NewReader(string(body)))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	return t.do(req)
+}
+
+// estimate is the first peak estimate of a model never loaded, whose
+// models.tags spelling is tag and file size fileBytes: EstimateFromShow when
+// models.show answers with the model's architecture, else EstimateMiB.
+func (t *Tracker) estimate(ctx context.Context, tag string, fileBytes int64) (mib int, from string) {
+	m := t.svc.Models
+	if m.Show != "" && fileBytes > 0 {
+		ctx, cancel := context.WithTimeout(ctx, showTimeout)
+		body, err := t.fetchShow(ctx, tag)
+		cancel()
+		if err == nil {
+			if mib, ok := EstimateFromShow(fileBytes, body, m.ContextLength, m.KVCacheType); ok {
+				return mib, "show"
+			}
+		} else {
+			t.opt.Log.Warn("models.show failed: estimating from the file size alone", "model", tag, "err", err)
+		}
+	}
+	return EstimateMiB(fileBytes), "tags"
+}
+
+// showTimeout bounds the models.show call that a request for a model never
+// loaded waits for.
+const showTimeout = 5 * time.Second
+
 // ensure returns the unit spelling of name, adding a unit if there is none
 // and the cap allows. It is safe for concurrent use.
 func (t *Tracker) ensure(name string) string {
+	return t.ensureEstimated(context.Background(), name, false)
+}
+
+// ensureEstimated is ensure; with estimate, a unit added for a model in
+// models.tags gets a first peak estimate, through models.show if set (a model
+// the probe lists needs none: its size_vram is known).
+func (t *Tracker) ensureEstimated(ctx context.Context, name string, estimate bool) string {
 	t.mu.Lock()
 	m := t.resolveLocked(name)
 	t.mu.Unlock()
@@ -342,11 +401,17 @@ func (t *Tracker) ensure(name string) string {
 		return name // no unit: the scheduler falls back to the service unit
 	}
 	t.added++
-	est := 0
-	if tag := t.taggedLocked(name); tag != "" {
-		est = EstimateMiB(t.tags[tag])
-	}
+	tag := t.taggedLocked(name)
+	file := t.tags[tag]
 	t.mu.Unlock()
+	est, from := 0, ""
+	if tag != "" {
+		if estimate {
+			est, from = t.estimate(ctx, tag, file)
+		} else {
+			est, from = EstimateMiB(file), "tags"
+		}
+	}
 
 	u := sched.ModelUnit(t.svc, name)
 	units.AddUnit(u, t.Control(name))
@@ -356,7 +421,7 @@ func (t *Tracker) ensure(name string) string {
 	t.mu.Lock()
 	t.known[name] = true
 	t.mu.Unlock()
-	t.opt.Log.Info("model unit added", "model", name, "estimate_mib", est)
+	t.opt.Log.Info("model unit added", "model", name, "estimate_mib", est, "estimate_from", from)
 	return name
 }
 
@@ -420,6 +485,17 @@ func (t *Tracker) Poll(ctx context.Context) (Loaded, error) {
 	}
 
 	t.mu.Lock()
+	if t.departed == nil {
+		t.departed = map[string]departure{}
+	}
+	for m, mib := range t.loaded.Models {
+		if !present[m] {
+			t.departed[m] = departure{at: now, mib: mib, base: t.rest}
+		}
+	}
+	for m := range present {
+		delete(t.departed, m)
+	}
 	t.loaded = l
 	units := t.units
 	var running, stopped []string
@@ -513,6 +589,11 @@ func (t *Tracker) get(ctx context.Context, path string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	return t.do(req)
+}
+
+// do sends req upstream and returns the body of a 200 reply.
+func (t *Tracker) do(req *http.Request) ([]byte, error) {
 	resp, err := t.opt.Client.Do(req)
 	if err != nil {
 		return nil, err
@@ -523,7 +604,7 @@ func (t *Tracker) get(ctx context.Context, path string) ([]byte, error) {
 		return nil, err
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("GET %s: status %d", target, resp.StatusCode)
+		return nil, fmt.Errorf("%s %s: status %d", req.Method, req.URL, resp.StatusCode)
 	}
 	return body, nil
 }
@@ -632,6 +713,12 @@ func (t *Tracker) Attribute(s sched.VRAMSnapshot) sched.VRAMSnapshot {
 
 	rest := out.UsedMiB[t.svc.Name] + out.ForeignMiB
 	t.rest = rest
+	now := time.Now()
+	for m, d := range t.departed {
+		if rest <= d.base+departSlackMiB || now.Sub(d.at) > t.opt.StartGrace {
+			delete(t.departed, m) // its memory is gone (or never will be)
+		}
+	}
 	type loading struct {
 		model string
 		e     expectedAt
@@ -653,6 +740,47 @@ func (t *Tracker) Attribute(s sched.VRAMSnapshot) sched.VRAMSnapshot {
 		out.UsedMiB[sched.UnitKey(t.svc.Name, x.model)] += grown
 	}
 	return out
+}
+
+// departSlackMiB is how far above its value while the model was still listed
+// the server's remainder may stay for a departed model's memory to count as
+// freed: runners of different models differ a little in overhead.
+const departSlackMiB = 256
+
+// ForLearning turns used, the per-unit VRAM of a snapshot this tracker has
+// attributed (a copy the caller owns), into what footprint learning may
+// record for this service's units, in place (gpusched-m83):
+//
+//   - A model unit gets exactly its size_vram while the probe lists it, and is
+//     left out otherwise. What Attribute moves to a loading model (the
+//     server's growth since its start) is right for admission but can
+//     include the runner's CUDA context, or the memory of a model the server
+//     is swapping out at the same time, so it is never learned.
+//   - The service unit is left out while a model is loading, or while a model
+//     that the probe stopped listing may still hold its memory (until the
+//     server's remainder is back to what it was with the model listed, or
+//     StartGrace has passed): that memory sits on the service unit meanwhile
+//     and is not the server's own.
+func (t *Tracker) ForLearning(used map[string]int) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for m := range t.known {
+		key := sched.UnitKey(t.svc.Name, m)
+		if mib, listed := t.loaded.Models[m]; listed {
+			used[key] = mib
+		} else {
+			delete(used, key)
+		}
+	}
+	loading := false
+	for m := range t.expected {
+		if _, listed := t.loaded.Models[m]; !listed {
+			loading = true
+		}
+	}
+	if loading || len(t.departed) > 0 {
+		delete(used, t.svc.Name)
+	}
 }
 
 // started records a model start (a cold load is about to begin) and asks Run
