@@ -34,9 +34,14 @@ services:
       - gpusched-state:/var/lib/gpusched
     networks:
       - sablier-net
+    # The admit, rejected and unload lines are the record of queue waits
+    # (gpusched-0nc, docs/overflow.md). json-file logs vanish when the
+    # container is recreated; mlbox's persistent journal keeps them for
+    # weeks. Read them with: journalctl CONTAINER_NAME=gpusched -o cat
+    # (docker logs still works through Docker's local cache).
     logging:
-      driver: json-file
-      options: { max-size: "20m", max-file: "5" }
+      driver: journald
+      options: { tag: gpusched }
 
 volumes:
   gpusched-state:

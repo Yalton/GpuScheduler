@@ -52,6 +52,7 @@ ssh yalt@192.168.50.210
 curl -s 127.0.0.1:9400/status | python3 -m json.tool    # units, VRAM, queue
 curl -s 127.0.0.1:9400/metrics | grep ^gpusched_
 docker logs -f gpusched                                 # JSON decisions
+journalctl CONTAINER_NAME=gpusched -o cat --since -7d   # same, kept across recreates
 curl -s -X POST 127.0.0.1:9400/services/comfyui/unload  # manual unload (409 if busy)
 curl -s -X POST '127.0.0.1:9400/services/ollama/unload?model=qwen3:14b'
 bash ~/Documents/Docker/gpusched/smoke.sh kokoro whisper  # or no args for all
