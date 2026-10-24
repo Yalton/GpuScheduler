@@ -5,3 +5,7 @@
 .beads-credential-key
 .beads/proxieddb/
 *.gate.lock*
+
+# Beads state lives on the shared server (vap-ldeh); never tracked
+.beads/
+.beads.embedded-*/
