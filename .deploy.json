@@ -1,0 +1,6 @@
+{
+  "target": "mlbox",
+  "config_files": [
+    "deploy/mlbox/.env"
+  ]
+}
