@@ -1,0 +1,257 @@
+// Architecture map for agents/GpuScheduler (LikeC4 1.60.0)
+
+model {
+  nvml = external 'NVIDIA NVML / GPU' {
+    description 'NVIDIA Management Library (libnvidia-ml.so) providing device VRAM totals, free memory, and per-PID GPU memory usage.'
+  }
+
+  docker_engine = external 'Docker Engine API' {
+    description 'Local Docker daemon (/var/run/docker.sock) and docker/compose CLI for container inspection and lifecycle control.'
+  }
+
+  systemd = external 'systemd' {
+    description 'Host systemd service manager (systemctl) used for starting, stopping, and attributing systemd-managed GPU services.'
+  }
+
+  procfs = external 'Linux /proc' {
+    description 'Host /proc filesystem used to resolve process trees and container/systemd cgroup membership.'
+  }
+
+  gpu_services = external 'Managed GPU Services' {
+    description 'Upstream GPU inference and generation services (e.g. Ollama, ComfyUI, vLLM, AUTOMATIC1111, ACE-Step) fronted by gpusched.'
+  }
+
+  prometheus = external 'Prometheus' {
+    description 'Metrics scraper polling the /metrics endpoint exposed on the admin HTTP listener.'
+  }
+
+  state_file = database 'State File (state.json)' {
+    description 'JSON state file persisting learned per-unit VRAM peaks and LRU usage history across restarts.'
+  }
+
+  gpusched = system 'GpuScheduler' {
+    description 'VRAM-aware reverse proxy that starts GPU services when VRAM fits, evicts idle services LRU-first, and queues requests when full.'
+    metadata {
+      repo 'agents/GpuScheduler'
+      source 'README.md'
+    }
+
+    cmd_gpusched = component 'CLI Entrypoint' {
+      description 'Parses CLI flags (--config, --check, --probe-gpu, --fake-gpu), opens NVML or fake GPU, and binds admin and service HTTP listeners.'
+      metadata {
+        source 'cmd/gpusched'
+        entry 'cmd/gpusched/main.go:main'
+      }
+    }
+
+    app = component 'Application Wiring & Reconciliation' {
+      description 'Wires sampler, attribution, scheduler broker, lifecycle controls, busy probes, model trackers, learner, proxies, and Prometheus metrics.'
+      metadata {
+        source 'internal/app'
+        entry 'internal/app/app.go:New'
+      }
+    }
+
+    config = component 'Configuration Loader' {
+      description 'Loads and validates gpusched YAML configuration, defaults, service definitions, lifecycle drivers, and gojq probe expressions.'
+      metadata {
+        source 'internal/config'
+        entry 'internal/config/config.go:Load'
+      }
+    }
+
+    sched = component 'VRAM Scheduler & Broker' {
+      description 'Core admission, LRU eviction, priority queueing (interactive vs batch), busy grace tracking, and async start/unload orchestration.'
+      metadata {
+        source 'internal/sched'
+        entry 'internal/sched/broker.go:NewBroker'
+      }
+    }
+
+    proxy = component 'Service Reverse Proxy' {
+      description 'Per-service HTTP/WebSocket reverse proxy that requests scheduler admission, handles passthroughs, and streams responses.'
+      metadata {
+        source 'internal/proxy'
+        entry 'internal/proxy/proxy.go:New'
+      }
+    }
+
+    admin = component 'Admin HTTP API' {
+      description 'Serves /status, /metrics, and manual POST /services/{name}/start and /unload endpoints on the admin listener.'
+      metadata {
+        source 'internal/admin'
+        entry 'internal/admin/admin.go:New'
+      }
+    }
+
+    gpu = component 'GPU & NVML Sampler' {
+      description 'Abstracts GPU memory/process readings via NVML (cgo) or Fake GPU, plus /proc process-tree helpers and periodic sampling.'
+      metadata {
+        source 'internal/gpu'
+        entry 'internal/gpu/nvml.go:OpenNVML'
+      }
+    }
+
+    attrib = component 'VRAM Attribution' {
+      description 'Maps GPU-holding host PIDs to configured services via /proc cgroups, Docker Engine container labels, systemd units, and command roots.'
+      metadata {
+        source 'internal/attrib'
+        entry 'internal/attrib/attrib.go:New'
+      }
+    }
+
+    lifecycle = component 'Service Lifecycle Drivers' {
+      description 'Starts, stops, readiness-probes, and runs ordered HTTP/stop unload actions for docker, compose, systemd, command, and none drivers.'
+      metadata {
+        source 'internal/lifecycle'
+        entry 'internal/lifecycle/lifecycle.go:New'
+      }
+    }
+
+    busy = component 'Busy Probe Poller' {
+      description 'Polls asynchronous service busy.probe endpoints and evaluates gojq expressions to track active jobs beyond HTTP request lifetimes.'
+      metadata {
+        source 'internal/busy'
+        entry 'internal/busy/busy.go:New'
+      }
+    }
+
+    models = component 'Multi-Model Tracker' {
+      description 'Tracks per-model units for Ollama-style servers via request key extraction, /api/ps polling, /api/tags & /api/show VRAM estimation, and per-model unloads.'
+      metadata {
+        source 'internal/models'
+        entry 'internal/models/tracker.go:New'
+      }
+    }
+
+    learn = component 'VRAM Peak Learner' {
+      description 'Records observed per-job VRAM peaks over a sliding window and atomically persists learned values to state.json.'
+      metadata {
+        source 'internal/learn'
+        entry 'internal/learn/learn.go:New'
+      }
+    }
+
+    // ---- Static import edges from cmd/gpusched ----
+    cmd_gpusched -[uses]-> app 'Creates and runs App'
+    cmd_gpusched -[uses]-> attrib 'Constructs VRAM attributor'
+    cmd_gpusched -[uses]-> config 'Loads YAML configuration'
+    cmd_gpusched -[uses]-> gpu 'Opens NVML or Fake GPU'
+    cmd_gpusched -[uses]-> lifecycle 'Checks systemd host availability'
+
+    // ---- Static import edges from internal/app ----
+    app -[uses]-> admin 'Mounts admin HTTP handlers'
+    app -[uses]-> attrib 'Resolves GPU process attribution'
+    app -[uses]-> busy 'Starts and wires busy probe pollers'
+    app -[uses]-> config 'Reads service and GPU settings'
+    app -[uses]-> gpu 'Runs GPU sampler loop'
+    app -[uses]-> learn 'Updates and persists learned VRAM peaks'
+    app -[uses]-> lifecycle 'Creates per-service lifecycle drivers'
+    app -[uses]-> models 'Creates per-service multi-model trackers'
+    app -[uses]-> proxy 'Creates per-service reverse proxies'
+    app -[uses]-> sched 'Drives Broker admission, view, and controls'
+
+    // ---- Static import edges from internal/admin ----
+    admin -[uses]-> config 'Reads priority constants'
+    admin -[uses]-> sched 'Queries status, admits upgrades, and triggers unloads'
+
+    // ---- Static import edges from internal/attrib ----
+    attrib -[uses]-> config 'Reads service attribution hints'
+    attrib -[uses]-> gpu 'Reads sampled GPU process list'
+
+    // ---- Static import edges from internal/busy ----
+    busy -[uses]-> config 'Reads probe URLs, intervals, and timeouts'
+
+    // ---- Static import edges from internal/lifecycle ----
+    lifecycle -[uses]-> config 'Reads driver, readiness, and unload config'
+
+    // ---- Static import edges from internal/models ----
+    models -[uses]-> config 'Reads models block and service config'
+    models -[uses]-> lifecycle 'Executes per-model HTTP unload actions'
+    models -[uses]-> sched 'Registers dynamic model units and running state'
+
+    // ---- Static import edges from internal/proxy ----
+    proxy -[uses]-> config 'Reads upstream URLs and passthrough matchers'
+    proxy -[uses]-> sched 'Requests admission tickets and releases on completion'
+
+    // ---- Static import edges from internal/sched ----
+    sched -[uses]-> config 'Reads queue, idle, and priority settings'
+
+    // ---- External & runtime dependencies ----
+    gpu -[uses]-> nvml 'Queries free VRAM and GPU processes via go-nvml'
+    gpu -[uses]-> procfs 'Walks /proc process trees for command attribution' {
+      metadata {
+        runtime 'yes'
+        source 'internal/gpu/procs.go'
+      }
+    }
+    attrib -[uses]-> docker_engine 'Lists containers and labels via Docker socket' {
+      metadata {
+        runtime 'yes'
+        source 'internal/attrib/docker.go'
+      }
+    }
+    attrib -[uses]-> procfs 'Reads /proc/<pid>/cgroup for PID attribution' {
+      metadata {
+        runtime 'yes'
+        source 'internal/attrib/attrib.go'
+      }
+    }
+    lifecycle -[uses]-> docker_engine 'Starts/stops containers via Docker socket and compose CLI' {
+      metadata {
+        runtime 'yes'
+        source 'internal/lifecycle/docker.go'
+      }
+    }
+    lifecycle -[uses]-> systemd 'Starts/stops units via systemctl' {
+      metadata {
+        runtime 'yes'
+        source 'internal/lifecycle/lifecycle.go'
+      }
+    }
+    lifecycle -[uses]-> gpu_services 'Polls readiness and sends HTTP unload requests' {
+      metadata {
+        runtime 'yes'
+        source 'internal/lifecycle/lifecycle.go'
+      }
+    }
+    proxy -[data]-> gpu_services 'Forwards HTTP/WebSocket requests and streams responses' {
+      metadata {
+        runtime 'yes'
+        source 'internal/proxy/proxy.go'
+      }
+    }
+    busy -[uses]-> gpu_services 'Polls busy.probe HTTP endpoints' {
+      metadata {
+        runtime 'yes'
+        source 'internal/busy/busy.go'
+      }
+    }
+    models -[uses]-> gpu_services 'Polls /api/ps, /api/tags, and /api/show' {
+      metadata {
+        runtime 'yes'
+        source 'internal/models/tracker.go'
+      }
+    }
+    learn -[data]-> state_file 'Reads and atomically writes learned VRAM peaks' {
+      metadata {
+        runtime 'yes'
+        source 'internal/learn/learn.go'
+      }
+    }
+    prometheus -[uses]-> admin 'Scrapes /metrics endpoint' {
+      metadata {
+        runtime 'yes'
+        source 'internal/app/metrics.go'
+      }
+    }
+  }
+}
+
+views {
+  view gpusched_overview of gpusched {
+    title 'GpuScheduler Architecture'
+    include *
+    autoLayout TopBottom
+  }
+}

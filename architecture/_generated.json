@@ -1,0 +1,1725 @@
+{
+  "schema_version": 2,
+  "compose": {
+    "file": null,
+    "services": []
+  },
+  "typescript": {
+    "routes": [],
+    "tables": [],
+    "mcp_tools": [],
+    "mcp_transports": [],
+    "mcp_transport_kinds": []
+  },
+  "interfaces": {
+    "http_routes": [],
+    "mcp_tools": [],
+    "cli_commands": []
+  },
+  "modules": [
+    {
+      "path": "cmd/gpusched/main.go",
+      "lines": 173,
+      "language": "go",
+      "complexity": 31
+    },
+    {
+      "path": "cmd/gpusched/probe.go",
+      "lines": 79,
+      "language": "go",
+      "complexity": 12
+    },
+    {
+      "path": "internal/admin/admin.go",
+      "lines": 92,
+      "language": "go",
+      "complexity": 11
+    },
+    {
+      "path": "internal/app/app.go",
+      "lines": 480,
+      "language": "go",
+      "complexity": 66
+    },
+    {
+      "path": "internal/app/control.go",
+      "lines": 155,
+      "language": "go",
+      "complexity": 21
+    },
+    {
+      "path": "internal/app/metrics.go",
+      "lines": 158,
+      "language": "go",
+      "complexity": 23
+    },
+    {
+      "path": "internal/app/roots.go",
+      "lines": 64,
+      "language": "go",
+      "complexity": 8
+    },
+    {
+      "path": "internal/app/view.go",
+      "lines": 129,
+      "language": "go",
+      "complexity": 12
+    },
+    {
+      "path": "internal/attrib/attrib.go",
+      "lines": 342,
+      "language": "go",
+      "complexity": 76
+    },
+    {
+      "path": "internal/attrib/cgroup.go",
+      "lines": 104,
+      "language": "go",
+      "complexity": 25
+    },
+    {
+      "path": "internal/attrib/docker.go",
+      "lines": 87,
+      "language": "go",
+      "complexity": 11
+    },
+    {
+      "path": "internal/busy/busy.go",
+      "lines": 264,
+      "language": "go",
+      "complexity": 54
+    },
+    {
+      "path": "internal/config/config.go",
+      "lines": 523,
+      "language": "go",
+      "complexity": 114
+    },
+    {
+      "path": "internal/gpu/fake.go",
+      "lines": 68,
+      "language": "go",
+      "complexity": 6
+    },
+    {
+      "path": "internal/gpu/gpu.go",
+      "lines": 32,
+      "language": "go",
+      "complexity": 2
+    },
+    {
+      "path": "internal/gpu/nvml.go",
+      "lines": 94,
+      "language": "go",
+      "complexity": 13
+    },
+    {
+      "path": "internal/gpu/nvml_nocgo.go",
+      "lines": 18,
+      "language": "go",
+      "complexity": 1
+    },
+    {
+      "path": "internal/gpu/procs.go",
+      "lines": 50,
+      "language": "go",
+      "complexity": 8
+    },
+    {
+      "path": "internal/gpu/sampler.go",
+      "lines": 182,
+      "language": "go",
+      "complexity": 30
+    },
+    {
+      "path": "internal/learn/learn.go",
+      "lines": 303,
+      "language": "go",
+      "complexity": 58
+    },
+    {
+      "path": "internal/lifecycle/docker.go",
+      "lines": 74,
+      "language": "go",
+      "complexity": 9
+    },
+    {
+      "path": "internal/lifecycle/hostcheck.go",
+      "lines": 84,
+      "language": "go",
+      "complexity": 22
+    },
+    {
+      "path": "internal/lifecycle/lifecycle.go",
+      "lines": 487,
+      "language": "go",
+      "complexity": 85
+    },
+    {
+      "path": "internal/models/estimate.go",
+      "lines": 122,
+      "language": "go",
+      "complexity": 31
+    },
+    {
+      "path": "internal/models/extract.go",
+      "lines": 85,
+      "language": "go",
+      "complexity": 12
+    },
+    {
+      "path": "internal/models/tracker.go",
+      "lines": 836,
+      "language": "go",
+      "complexity": 167
+    },
+    {
+      "path": "internal/proxy/proxy.go",
+      "lines": 164,
+      "language": "go",
+      "complexity": 25
+    },
+    {
+      "path": "internal/sched/admitall.go",
+      "lines": 57,
+      "language": "go",
+      "complexity": 5
+    },
+    {
+      "path": "internal/sched/broker.go",
+      "lines": 453,
+      "language": "go",
+      "complexity": 68
+    },
+    {
+      "path": "internal/sched/core.go",
+      "lines": 1099,
+      "language": "go",
+      "complexity": 267
+    },
+    {
+      "path": "internal/sched/sched.go",
+      "lines": 90,
+      "language": "go",
+      "complexity": 8
+    }
+  ],
+  "edges": [
+    {
+      "from": "cmd/gpusched/main.go",
+      "to": "context",
+      "source": "cmd/gpusched/main.go:6"
+    },
+    {
+      "from": "cmd/gpusched/main.go",
+      "to": "errors",
+      "source": "cmd/gpusched/main.go:7"
+    },
+    {
+      "from": "cmd/gpusched/main.go",
+      "to": "flag",
+      "source": "cmd/gpusched/main.go:8"
+    },
+    {
+      "from": "cmd/gpusched/main.go",
+      "to": "fmt",
+      "source": "cmd/gpusched/main.go:9"
+    },
+    {
+      "from": "cmd/gpusched/main.go",
+      "to": "internal/app/app.go",
+      "source": "cmd/gpusched/main.go:19"
+    },
+    {
+      "from": "cmd/gpusched/main.go",
+      "to": "internal/app/control.go",
+      "source": "cmd/gpusched/main.go:19"
+    },
+    {
+      "from": "cmd/gpusched/main.go",
+      "to": "internal/app/metrics.go",
+      "source": "cmd/gpusched/main.go:19"
+    },
+    {
+      "from": "cmd/gpusched/main.go",
+      "to": "internal/app/roots.go",
+      "source": "cmd/gpusched/main.go:19"
+    },
+    {
+      "from": "cmd/gpusched/main.go",
+      "to": "internal/app/view.go",
+      "source": "cmd/gpusched/main.go:19"
+    },
+    {
+      "from": "cmd/gpusched/main.go",
+      "to": "internal/attrib/attrib.go",
+      "source": "cmd/gpusched/main.go:20"
+    },
+    {
+      "from": "cmd/gpusched/main.go",
+      "to": "internal/attrib/cgroup.go",
+      "source": "cmd/gpusched/main.go:20"
+    },
+    {
+      "from": "cmd/gpusched/main.go",
+      "to": "internal/attrib/docker.go",
+      "source": "cmd/gpusched/main.go:20"
+    },
+    {
+      "from": "cmd/gpusched/main.go",
+      "to": "internal/config/config.go",
+      "source": "cmd/gpusched/main.go:21"
+    },
+    {
+      "from": "cmd/gpusched/main.go",
+      "to": "internal/gpu/fake.go",
+      "source": "cmd/gpusched/main.go:22"
+    },
+    {
+      "from": "cmd/gpusched/main.go",
+      "to": "internal/gpu/gpu.go",
+      "source": "cmd/gpusched/main.go:22"
+    },
+    {
+      "from": "cmd/gpusched/main.go",
+      "to": "internal/gpu/nvml.go",
+      "source": "cmd/gpusched/main.go:22"
+    },
+    {
+      "from": "cmd/gpusched/main.go",
+      "to": "internal/gpu/nvml_nocgo.go",
+      "source": "cmd/gpusched/main.go:22"
+    },
+    {
+      "from": "cmd/gpusched/main.go",
+      "to": "internal/gpu/procs.go",
+      "source": "cmd/gpusched/main.go:22"
+    },
+    {
+      "from": "cmd/gpusched/main.go",
+      "to": "internal/gpu/sampler.go",
+      "source": "cmd/gpusched/main.go:22"
+    },
+    {
+      "from": "cmd/gpusched/main.go",
+      "to": "internal/lifecycle/docker.go",
+      "source": "cmd/gpusched/main.go:23"
+    },
+    {
+      "from": "cmd/gpusched/main.go",
+      "to": "internal/lifecycle/hostcheck.go",
+      "source": "cmd/gpusched/main.go:23"
+    },
+    {
+      "from": "cmd/gpusched/main.go",
+      "to": "internal/lifecycle/lifecycle.go",
+      "source": "cmd/gpusched/main.go:23"
+    },
+    {
+      "from": "cmd/gpusched/main.go",
+      "to": "log/slog",
+      "source": "cmd/gpusched/main.go:10"
+    },
+    {
+      "from": "cmd/gpusched/main.go",
+      "to": "net",
+      "source": "cmd/gpusched/main.go:11"
+    },
+    {
+      "from": "cmd/gpusched/main.go",
+      "to": "net/http",
+      "source": "cmd/gpusched/main.go:12"
+    },
+    {
+      "from": "cmd/gpusched/main.go",
+      "to": "os",
+      "source": "cmd/gpusched/main.go:13"
+    },
+    {
+      "from": "cmd/gpusched/main.go",
+      "to": "os/signal",
+      "source": "cmd/gpusched/main.go:14"
+    },
+    {
+      "from": "cmd/gpusched/main.go",
+      "to": "sync",
+      "source": "cmd/gpusched/main.go:15"
+    },
+    {
+      "from": "cmd/gpusched/main.go",
+      "to": "syscall",
+      "source": "cmd/gpusched/main.go:16"
+    },
+    {
+      "from": "cmd/gpusched/main.go",
+      "to": "time",
+      "source": "cmd/gpusched/main.go:17"
+    },
+    {
+      "from": "cmd/gpusched/probe.go",
+      "to": "context",
+      "source": "cmd/gpusched/probe.go:4"
+    },
+    {
+      "from": "cmd/gpusched/probe.go",
+      "to": "fmt",
+      "source": "cmd/gpusched/probe.go:5"
+    },
+    {
+      "from": "cmd/gpusched/probe.go",
+      "to": "internal/attrib/attrib.go",
+      "source": "cmd/gpusched/probe.go:13"
+    },
+    {
+      "from": "cmd/gpusched/probe.go",
+      "to": "internal/attrib/cgroup.go",
+      "source": "cmd/gpusched/probe.go:13"
+    },
+    {
+      "from": "cmd/gpusched/probe.go",
+      "to": "internal/attrib/docker.go",
+      "source": "cmd/gpusched/probe.go:13"
+    },
+    {
+      "from": "cmd/gpusched/probe.go",
+      "to": "internal/config/config.go",
+      "source": "cmd/gpusched/probe.go:14"
+    },
+    {
+      "from": "cmd/gpusched/probe.go",
+      "to": "internal/gpu/fake.go",
+      "source": "cmd/gpusched/probe.go:15"
+    },
+    {
+      "from": "cmd/gpusched/probe.go",
+      "to": "internal/gpu/gpu.go",
+      "source": "cmd/gpusched/probe.go:15"
+    },
+    {
+      "from": "cmd/gpusched/probe.go",
+      "to": "internal/gpu/nvml.go",
+      "source": "cmd/gpusched/probe.go:15"
+    },
+    {
+      "from": "cmd/gpusched/probe.go",
+      "to": "internal/gpu/nvml_nocgo.go",
+      "source": "cmd/gpusched/probe.go:15"
+    },
+    {
+      "from": "cmd/gpusched/probe.go",
+      "to": "internal/gpu/procs.go",
+      "source": "cmd/gpusched/probe.go:15"
+    },
+    {
+      "from": "cmd/gpusched/probe.go",
+      "to": "internal/gpu/sampler.go",
+      "source": "cmd/gpusched/probe.go:15"
+    },
+    {
+      "from": "cmd/gpusched/probe.go",
+      "to": "io",
+      "source": "cmd/gpusched/probe.go:6"
+    },
+    {
+      "from": "cmd/gpusched/probe.go",
+      "to": "maps",
+      "source": "cmd/gpusched/probe.go:7"
+    },
+    {
+      "from": "cmd/gpusched/probe.go",
+      "to": "os",
+      "source": "cmd/gpusched/probe.go:8"
+    },
+    {
+      "from": "cmd/gpusched/probe.go",
+      "to": "slices",
+      "source": "cmd/gpusched/probe.go:9"
+    },
+    {
+      "from": "cmd/gpusched/probe.go",
+      "to": "text/tabwriter",
+      "source": "cmd/gpusched/probe.go:10"
+    },
+    {
+      "from": "cmd/gpusched/probe.go",
+      "to": "time",
+      "source": "cmd/gpusched/probe.go:11"
+    },
+    {
+      "from": "internal/admin/admin.go",
+      "to": "context",
+      "source": "internal/admin/admin.go:7"
+    },
+    {
+      "from": "internal/admin/admin.go",
+      "to": "encoding/json",
+      "source": "internal/admin/admin.go:8"
+    },
+    {
+      "from": "internal/admin/admin.go",
+      "to": "errors",
+      "source": "internal/admin/admin.go:9"
+    },
+    {
+      "from": "internal/admin/admin.go",
+      "to": "internal/config/config.go",
+      "source": "internal/admin/admin.go:12"
+    },
+    {
+      "from": "internal/admin/admin.go",
+      "to": "internal/sched/admitall.go",
+      "source": "internal/admin/admin.go:13"
+    },
+    {
+      "from": "internal/admin/admin.go",
+      "to": "internal/sched/broker.go",
+      "source": "internal/admin/admin.go:13"
+    },
+    {
+      "from": "internal/admin/admin.go",
+      "to": "internal/sched/core.go",
+      "source": "internal/admin/admin.go:13"
+    },
+    {
+      "from": "internal/admin/admin.go",
+      "to": "internal/sched/sched.go",
+      "source": "internal/admin/admin.go:13"
+    },
+    {
+      "from": "internal/admin/admin.go",
+      "to": "net/http",
+      "source": "internal/admin/admin.go:10"
+    },
+    {
+      "from": "internal/app/app.go",
+      "to": "context",
+      "source": "internal/app/app.go:13"
+    },
+    {
+      "from": "internal/app/app.go",
+      "to": "errors",
+      "source": "internal/app/app.go:14"
+    },
+    {
+      "from": "internal/app/app.go",
+      "to": "fmt",
+      "source": "internal/app/app.go:15"
+    },
+    {
+      "from": "internal/app/app.go",
+      "to": "internal/admin/admin.go",
+      "source": "internal/app/app.go:21"
+    },
+    {
+      "from": "internal/app/app.go",
+      "to": "internal/attrib/attrib.go",
+      "source": "internal/app/app.go:22"
+    },
+    {
+      "from": "internal/app/app.go",
+      "to": "internal/attrib/cgroup.go",
+      "source": "internal/app/app.go:22"
+    },
+    {
+      "from": "internal/app/app.go",
+      "to": "internal/attrib/docker.go",
+      "source": "internal/app/app.go:22"
+    },
+    {
+      "from": "internal/app/app.go",
+      "to": "internal/busy/busy.go",
+      "source": "internal/app/app.go:23"
+    },
+    {
+      "from": "internal/app/app.go",
+      "to": "internal/config/config.go",
+      "source": "internal/app/app.go:24"
+    },
+    {
+      "from": "internal/app/app.go",
+      "to": "internal/gpu/fake.go",
+      "source": "internal/app/app.go:25"
+    },
+    {
+      "from": "internal/app/app.go",
+      "to": "internal/gpu/gpu.go",
+      "source": "internal/app/app.go:25"
+    },
+    {
+      "from": "internal/app/app.go",
+      "to": "internal/gpu/nvml.go",
+      "source": "internal/app/app.go:25"
+    },
+    {
+      "from": "internal/app/app.go",
+      "to": "internal/gpu/nvml_nocgo.go",
+      "source": "internal/app/app.go:25"
+    },
+    {
+      "from": "internal/app/app.go",
+      "to": "internal/gpu/procs.go",
+      "source": "internal/app/app.go:25"
+    },
+    {
+      "from": "internal/app/app.go",
+      "to": "internal/gpu/sampler.go",
+      "source": "internal/app/app.go:25"
+    },
+    {
+      "from": "internal/app/app.go",
+      "to": "internal/learn/learn.go",
+      "source": "internal/app/app.go:26"
+    },
+    {
+      "from": "internal/app/app.go",
+      "to": "internal/lifecycle/docker.go",
+      "source": "internal/app/app.go:27"
+    },
+    {
+      "from": "internal/app/app.go",
+      "to": "internal/lifecycle/hostcheck.go",
+      "source": "internal/app/app.go:27"
+    },
+    {
+      "from": "internal/app/app.go",
+      "to": "internal/lifecycle/lifecycle.go",
+      "source": "internal/app/app.go:27"
+    },
+    {
+      "from": "internal/app/app.go",
+      "to": "internal/models/estimate.go",
+      "source": "internal/app/app.go:28"
+    },
+    {
+      "from": "internal/app/app.go",
+      "to": "internal/models/extract.go",
+      "source": "internal/app/app.go:28"
+    },
+    {
+      "from": "internal/app/app.go",
+      "to": "internal/models/tracker.go",
+      "source": "internal/app/app.go:28"
+    },
+    {
+      "from": "internal/app/app.go",
+      "to": "internal/proxy/proxy.go",
+      "source": "internal/app/app.go:29"
+    },
+    {
+      "from": "internal/app/app.go",
+      "to": "internal/sched/admitall.go",
+      "source": "internal/app/app.go:30"
+    },
+    {
+      "from": "internal/app/app.go",
+      "to": "internal/sched/broker.go",
+      "source": "internal/app/app.go:30"
+    },
+    {
+      "from": "internal/app/app.go",
+      "to": "internal/sched/core.go",
+      "source": "internal/app/app.go:30"
+    },
+    {
+      "from": "internal/app/app.go",
+      "to": "internal/sched/sched.go",
+      "source": "internal/app/app.go:30"
+    },
+    {
+      "from": "internal/app/app.go",
+      "to": "log/slog",
+      "source": "internal/app/app.go:16"
+    },
+    {
+      "from": "internal/app/app.go",
+      "to": "net/http",
+      "source": "internal/app/app.go:17"
+    },
+    {
+      "from": "internal/app/app.go",
+      "to": "sync",
+      "source": "internal/app/app.go:18"
+    },
+    {
+      "from": "internal/app/app.go",
+      "to": "time",
+      "source": "internal/app/app.go:19"
+    },
+    {
+      "from": "internal/app/control.go",
+      "to": "context",
+      "source": "internal/app/control.go:4"
+    },
+    {
+      "from": "internal/app/control.go",
+      "to": "internal/config/config.go",
+      "source": "internal/app/control.go:7"
+    },
+    {
+      "from": "internal/app/control.go",
+      "to": "internal/lifecycle/docker.go",
+      "source": "internal/app/control.go:8"
+    },
+    {
+      "from": "internal/app/control.go",
+      "to": "internal/lifecycle/hostcheck.go",
+      "source": "internal/app/control.go:8"
+    },
+    {
+      "from": "internal/app/control.go",
+      "to": "internal/lifecycle/lifecycle.go",
+      "source": "internal/app/control.go:8"
+    },
+    {
+      "from": "internal/app/control.go",
+      "to": "sync",
+      "source": "internal/app/control.go:5"
+    },
+    {
+      "from": "internal/app/metrics.go",
+      "to": "github.com/prometheus/client_golang/prometheus",
+      "source": "internal/app/metrics.go:7"
+    },
+    {
+      "from": "internal/app/metrics.go",
+      "to": "github.com/prometheus/client_golang/prometheus/collectors",
+      "source": "internal/app/metrics.go:8"
+    },
+    {
+      "from": "internal/app/metrics.go",
+      "to": "github.com/prometheus/client_golang/prometheus/promhttp",
+      "source": "internal/app/metrics.go:9"
+    },
+    {
+      "from": "internal/app/metrics.go",
+      "to": "internal/sched/admitall.go",
+      "source": "internal/app/metrics.go:11"
+    },
+    {
+      "from": "internal/app/metrics.go",
+      "to": "internal/sched/broker.go",
+      "source": "internal/app/metrics.go:11"
+    },
+    {
+      "from": "internal/app/metrics.go",
+      "to": "internal/sched/core.go",
+      "source": "internal/app/metrics.go:11"
+    },
+    {
+      "from": "internal/app/metrics.go",
+      "to": "internal/sched/sched.go",
+      "source": "internal/app/metrics.go:11"
+    },
+    {
+      "from": "internal/app/metrics.go",
+      "to": "net/http",
+      "source": "internal/app/metrics.go:4"
+    },
+    {
+      "from": "internal/app/metrics.go",
+      "to": "strconv",
+      "source": "internal/app/metrics.go:5"
+    },
+    {
+      "from": "internal/app/roots.go",
+      "to": "context",
+      "source": "internal/app/roots.go:4"
+    },
+    {
+      "from": "internal/app/roots.go",
+      "to": "internal/config/config.go",
+      "source": "internal/app/roots.go:6"
+    },
+    {
+      "from": "internal/app/roots.go",
+      "to": "internal/lifecycle/docker.go",
+      "source": "internal/app/roots.go:7"
+    },
+    {
+      "from": "internal/app/roots.go",
+      "to": "internal/lifecycle/hostcheck.go",
+      "source": "internal/app/roots.go:7"
+    },
+    {
+      "from": "internal/app/roots.go",
+      "to": "internal/lifecycle/lifecycle.go",
+      "source": "internal/app/roots.go:7"
+    },
+    {
+      "from": "internal/app/view.go",
+      "to": "context",
+      "source": "internal/app/view.go:4"
+    },
+    {
+      "from": "internal/app/view.go",
+      "to": "fmt",
+      "source": "internal/app/view.go:5"
+    },
+    {
+      "from": "internal/app/view.go",
+      "to": "internal/models/estimate.go",
+      "source": "internal/app/view.go:9"
+    },
+    {
+      "from": "internal/app/view.go",
+      "to": "internal/models/extract.go",
+      "source": "internal/app/view.go:9"
+    },
+    {
+      "from": "internal/app/view.go",
+      "to": "internal/models/tracker.go",
+      "source": "internal/app/view.go:9"
+    },
+    {
+      "from": "internal/app/view.go",
+      "to": "internal/sched/admitall.go",
+      "source": "internal/app/view.go:10"
+    },
+    {
+      "from": "internal/app/view.go",
+      "to": "internal/sched/broker.go",
+      "source": "internal/app/view.go:10"
+    },
+    {
+      "from": "internal/app/view.go",
+      "to": "internal/sched/core.go",
+      "source": "internal/app/view.go:10"
+    },
+    {
+      "from": "internal/app/view.go",
+      "to": "internal/sched/sched.go",
+      "source": "internal/app/view.go:10"
+    },
+    {
+      "from": "internal/app/view.go",
+      "to": "maps",
+      "source": "internal/app/view.go:6"
+    },
+    {
+      "from": "internal/app/view.go",
+      "to": "sync",
+      "source": "internal/app/view.go:7"
+    },
+    {
+      "from": "internal/attrib/attrib.go",
+      "to": "context",
+      "source": "internal/attrib/attrib.go:21"
+    },
+    {
+      "from": "internal/attrib/attrib.go",
+      "to": "errors",
+      "source": "internal/attrib/attrib.go:22"
+    },
+    {
+      "from": "internal/attrib/attrib.go",
+      "to": "fmt",
+      "source": "internal/attrib/attrib.go:23"
+    },
+    {
+      "from": "internal/attrib/attrib.go",
+      "to": "internal/config/config.go",
+      "source": "internal/attrib/attrib.go:31"
+    },
+    {
+      "from": "internal/attrib/attrib.go",
+      "to": "internal/gpu/fake.go",
+      "source": "internal/attrib/attrib.go:32"
+    },
+    {
+      "from": "internal/attrib/attrib.go",
+      "to": "internal/gpu/gpu.go",
+      "source": "internal/attrib/attrib.go:32"
+    },
+    {
+      "from": "internal/attrib/attrib.go",
+      "to": "internal/gpu/nvml.go",
+      "source": "internal/attrib/attrib.go:32"
+    },
+    {
+      "from": "internal/attrib/attrib.go",
+      "to": "internal/gpu/nvml_nocgo.go",
+      "source": "internal/attrib/attrib.go:32"
+    },
+    {
+      "from": "internal/attrib/attrib.go",
+      "to": "internal/gpu/procs.go",
+      "source": "internal/attrib/attrib.go:32"
+    },
+    {
+      "from": "internal/attrib/attrib.go",
+      "to": "internal/gpu/sampler.go",
+      "source": "internal/attrib/attrib.go:32"
+    },
+    {
+      "from": "internal/attrib/attrib.go",
+      "to": "os",
+      "source": "internal/attrib/attrib.go:24"
+    },
+    {
+      "from": "internal/attrib/attrib.go",
+      "to": "path/filepath",
+      "source": "internal/attrib/attrib.go:25"
+    },
+    {
+      "from": "internal/attrib/attrib.go",
+      "to": "strconv",
+      "source": "internal/attrib/attrib.go:26"
+    },
+    {
+      "from": "internal/attrib/attrib.go",
+      "to": "strings",
+      "source": "internal/attrib/attrib.go:27"
+    },
+    {
+      "from": "internal/attrib/attrib.go",
+      "to": "sync",
+      "source": "internal/attrib/attrib.go:28"
+    },
+    {
+      "from": "internal/attrib/attrib.go",
+      "to": "time",
+      "source": "internal/attrib/attrib.go:29"
+    },
+    {
+      "from": "internal/attrib/cgroup.go",
+      "to": "regexp",
+      "source": "internal/attrib/cgroup.go:4"
+    },
+    {
+      "from": "internal/attrib/cgroup.go",
+      "to": "strings",
+      "source": "internal/attrib/cgroup.go:5"
+    },
+    {
+      "from": "internal/attrib/docker.go",
+      "to": "context",
+      "source": "internal/attrib/docker.go:4"
+    },
+    {
+      "from": "internal/attrib/docker.go",
+      "to": "encoding/json",
+      "source": "internal/attrib/docker.go:5"
+    },
+    {
+      "from": "internal/attrib/docker.go",
+      "to": "fmt",
+      "source": "internal/attrib/docker.go:6"
+    },
+    {
+      "from": "internal/attrib/docker.go",
+      "to": "io",
+      "source": "internal/attrib/docker.go:7"
+    },
+    {
+      "from": "internal/attrib/docker.go",
+      "to": "net",
+      "source": "internal/attrib/docker.go:8"
+    },
+    {
+      "from": "internal/attrib/docker.go",
+      "to": "net/http",
+      "source": "internal/attrib/docker.go:9"
+    },
+    {
+      "from": "internal/attrib/docker.go",
+      "to": "os",
+      "source": "internal/attrib/docker.go:10"
+    },
+    {
+      "from": "internal/attrib/docker.go",
+      "to": "strings",
+      "source": "internal/attrib/docker.go:11"
+    },
+    {
+      "from": "internal/attrib/docker.go",
+      "to": "time",
+      "source": "internal/attrib/docker.go:12"
+    },
+    {
+      "from": "internal/busy/busy.go",
+      "to": "context",
+      "source": "internal/busy/busy.go:16"
+    },
+    {
+      "from": "internal/busy/busy.go",
+      "to": "encoding/json",
+      "source": "internal/busy/busy.go:17"
+    },
+    {
+      "from": "internal/busy/busy.go",
+      "to": "fmt",
+      "source": "internal/busy/busy.go:18"
+    },
+    {
+      "from": "internal/busy/busy.go",
+      "to": "github.com/itchyny/gojq",
+      "source": "internal/busy/busy.go:28"
+    },
+    {
+      "from": "internal/busy/busy.go",
+      "to": "internal/config/config.go",
+      "source": "internal/busy/busy.go:30"
+    },
+    {
+      "from": "internal/busy/busy.go",
+      "to": "io",
+      "source": "internal/busy/busy.go:19"
+    },
+    {
+      "from": "internal/busy/busy.go",
+      "to": "log/slog",
+      "source": "internal/busy/busy.go:20"
+    },
+    {
+      "from": "internal/busy/busy.go",
+      "to": "net/http",
+      "source": "internal/busy/busy.go:21"
+    },
+    {
+      "from": "internal/busy/busy.go",
+      "to": "net/url",
+      "source": "internal/busy/busy.go:22"
+    },
+    {
+      "from": "internal/busy/busy.go",
+      "to": "strings",
+      "source": "internal/busy/busy.go:23"
+    },
+    {
+      "from": "internal/busy/busy.go",
+      "to": "sync",
+      "source": "internal/busy/busy.go:24"
+    },
+    {
+      "from": "internal/busy/busy.go",
+      "to": "sync/atomic",
+      "source": "internal/busy/busy.go:25"
+    },
+    {
+      "from": "internal/busy/busy.go",
+      "to": "time",
+      "source": "internal/busy/busy.go:26"
+    },
+    {
+      "from": "internal/config/config.go",
+      "to": "bytes",
+      "source": "internal/config/config.go:7"
+    },
+    {
+      "from": "internal/config/config.go",
+      "to": "errors",
+      "source": "internal/config/config.go:8"
+    },
+    {
+      "from": "internal/config/config.go",
+      "to": "fmt",
+      "source": "internal/config/config.go:9"
+    },
+    {
+      "from": "internal/config/config.go",
+      "to": "github.com/itchyny/gojq",
+      "source": "internal/config/config.go:16"
+    },
+    {
+      "from": "internal/config/config.go",
+      "to": "gopkg.in/yaml.v3",
+      "source": "internal/config/config.go:17"
+    },
+    {
+      "from": "internal/config/config.go",
+      "to": "net/url",
+      "source": "internal/config/config.go:10"
+    },
+    {
+      "from": "internal/config/config.go",
+      "to": "os",
+      "source": "internal/config/config.go:11"
+    },
+    {
+      "from": "internal/config/config.go",
+      "to": "sort",
+      "source": "internal/config/config.go:12"
+    },
+    {
+      "from": "internal/config/config.go",
+      "to": "strings",
+      "source": "internal/config/config.go:13"
+    },
+    {
+      "from": "internal/config/config.go",
+      "to": "time",
+      "source": "internal/config/config.go:14"
+    },
+    {
+      "from": "internal/gpu/fake.go",
+      "to": "slices",
+      "source": "internal/gpu/fake.go:4"
+    },
+    {
+      "from": "internal/gpu/fake.go",
+      "to": "sync",
+      "source": "internal/gpu/fake.go:5"
+    },
+    {
+      "from": "internal/gpu/nvml.go",
+      "to": "errors",
+      "source": "internal/gpu/nvml.go:6"
+    },
+    {
+      "from": "internal/gpu/nvml.go",
+      "to": "fmt",
+      "source": "internal/gpu/nvml.go:7"
+    },
+    {
+      "from": "internal/gpu/nvml.go",
+      "to": "github.com/NVIDIA/go-nvml/pkg/nvml",
+      "source": "internal/gpu/nvml.go:10"
+    },
+    {
+      "from": "internal/gpu/nvml.go",
+      "to": "sync",
+      "source": "internal/gpu/nvml.go:8"
+    },
+    {
+      "from": "internal/gpu/nvml_nocgo.go",
+      "to": "errors",
+      "source": "internal/gpu/nvml_nocgo.go:5"
+    },
+    {
+      "from": "internal/gpu/procs.go",
+      "to": "os",
+      "source": "internal/gpu/procs.go:4"
+    },
+    {
+      "from": "internal/gpu/procs.go",
+      "to": "path/filepath",
+      "source": "internal/gpu/procs.go:5"
+    },
+    {
+      "from": "internal/gpu/procs.go",
+      "to": "sort",
+      "source": "internal/gpu/procs.go:6"
+    },
+    {
+      "from": "internal/gpu/procs.go",
+      "to": "strconv",
+      "source": "internal/gpu/procs.go:7"
+    },
+    {
+      "from": "internal/gpu/procs.go",
+      "to": "strings",
+      "source": "internal/gpu/procs.go:8"
+    },
+    {
+      "from": "internal/gpu/sampler.go",
+      "to": "context",
+      "source": "internal/gpu/sampler.go:4"
+    },
+    {
+      "from": "internal/gpu/sampler.go",
+      "to": "maps",
+      "source": "internal/gpu/sampler.go:5"
+    },
+    {
+      "from": "internal/gpu/sampler.go",
+      "to": "slices",
+      "source": "internal/gpu/sampler.go:6"
+    },
+    {
+      "from": "internal/gpu/sampler.go",
+      "to": "sync",
+      "source": "internal/gpu/sampler.go:7"
+    },
+    {
+      "from": "internal/gpu/sampler.go",
+      "to": "time",
+      "source": "internal/gpu/sampler.go:8"
+    },
+    {
+      "from": "internal/learn/learn.go",
+      "to": "encoding/json",
+      "source": "internal/learn/learn.go:8"
+    },
+    {
+      "from": "internal/learn/learn.go",
+      "to": "errors",
+      "source": "internal/learn/learn.go:9"
+    },
+    {
+      "from": "internal/learn/learn.go",
+      "to": "fmt",
+      "source": "internal/learn/learn.go:10"
+    },
+    {
+      "from": "internal/learn/learn.go",
+      "to": "log",
+      "source": "internal/learn/learn.go:11"
+    },
+    {
+      "from": "internal/learn/learn.go",
+      "to": "os",
+      "source": "internal/learn/learn.go:12"
+    },
+    {
+      "from": "internal/learn/learn.go",
+      "to": "path/filepath",
+      "source": "internal/learn/learn.go:13"
+    },
+    {
+      "from": "internal/learn/learn.go",
+      "to": "sort",
+      "source": "internal/learn/learn.go:14"
+    },
+    {
+      "from": "internal/learn/learn.go",
+      "to": "sync",
+      "source": "internal/learn/learn.go:15"
+    },
+    {
+      "from": "internal/learn/learn.go",
+      "to": "time",
+      "source": "internal/learn/learn.go:16"
+    },
+    {
+      "from": "internal/lifecycle/docker.go",
+      "to": "context",
+      "source": "internal/lifecycle/docker.go:4"
+    },
+    {
+      "from": "internal/lifecycle/docker.go",
+      "to": "encoding/json",
+      "source": "internal/lifecycle/docker.go:5"
+    },
+    {
+      "from": "internal/lifecycle/docker.go",
+      "to": "fmt",
+      "source": "internal/lifecycle/docker.go:6"
+    },
+    {
+      "from": "internal/lifecycle/docker.go",
+      "to": "io",
+      "source": "internal/lifecycle/docker.go:7"
+    },
+    {
+      "from": "internal/lifecycle/docker.go",
+      "to": "net",
+      "source": "internal/lifecycle/docker.go:8"
+    },
+    {
+      "from": "internal/lifecycle/docker.go",
+      "to": "net/http",
+      "source": "internal/lifecycle/docker.go:9"
+    },
+    {
+      "from": "internal/lifecycle/docker.go",
+      "to": "net/url",
+      "source": "internal/lifecycle/docker.go:10"
+    },
+    {
+      "from": "internal/lifecycle/hostcheck.go",
+      "to": "context",
+      "source": "internal/lifecycle/hostcheck.go:4"
+    },
+    {
+      "from": "internal/lifecycle/hostcheck.go",
+      "to": "errors",
+      "source": "internal/lifecycle/hostcheck.go:5"
+    },
+    {
+      "from": "internal/lifecycle/hostcheck.go",
+      "to": "fmt",
+      "source": "internal/lifecycle/hostcheck.go:6"
+    },
+    {
+      "from": "internal/lifecycle/hostcheck.go",
+      "to": "internal/config/config.go",
+      "source": "internal/lifecycle/hostcheck.go:11"
+    },
+    {
+      "from": "internal/lifecycle/hostcheck.go",
+      "to": "os",
+      "source": "internal/lifecycle/hostcheck.go:7"
+    },
+    {
+      "from": "internal/lifecycle/hostcheck.go",
+      "to": "os/exec",
+      "source": "internal/lifecycle/hostcheck.go:8"
+    },
+    {
+      "from": "internal/lifecycle/hostcheck.go",
+      "to": "strings",
+      "source": "internal/lifecycle/hostcheck.go:9"
+    },
+    {
+      "from": "internal/lifecycle/lifecycle.go",
+      "to": "bytes",
+      "source": "internal/lifecycle/lifecycle.go:8"
+    },
+    {
+      "from": "internal/lifecycle/lifecycle.go",
+      "to": "context",
+      "source": "internal/lifecycle/lifecycle.go:9"
+    },
+    {
+      "from": "internal/lifecycle/lifecycle.go",
+      "to": "errors",
+      "source": "internal/lifecycle/lifecycle.go:10"
+    },
+    {
+      "from": "internal/lifecycle/lifecycle.go",
+      "to": "fmt",
+      "source": "internal/lifecycle/lifecycle.go:11"
+    },
+    {
+      "from": "internal/lifecycle/lifecycle.go",
+      "to": "internal/config/config.go",
+      "source": "internal/lifecycle/lifecycle.go:24"
+    },
+    {
+      "from": "internal/lifecycle/lifecycle.go",
+      "to": "net",
+      "source": "internal/lifecycle/lifecycle.go:12"
+    },
+    {
+      "from": "internal/lifecycle/lifecycle.go",
+      "to": "net/http",
+      "source": "internal/lifecycle/lifecycle.go:13"
+    },
+    {
+      "from": "internal/lifecycle/lifecycle.go",
+      "to": "net/url",
+      "source": "internal/lifecycle/lifecycle.go:14"
+    },
+    {
+      "from": "internal/lifecycle/lifecycle.go",
+      "to": "os",
+      "source": "internal/lifecycle/lifecycle.go:15"
+    },
+    {
+      "from": "internal/lifecycle/lifecycle.go",
+      "to": "os/exec",
+      "source": "internal/lifecycle/lifecycle.go:16"
+    },
+    {
+      "from": "internal/lifecycle/lifecycle.go",
+      "to": "path/filepath",
+      "source": "internal/lifecycle/lifecycle.go:17"
+    },
+    {
+      "from": "internal/lifecycle/lifecycle.go",
+      "to": "strconv",
+      "source": "internal/lifecycle/lifecycle.go:18"
+    },
+    {
+      "from": "internal/lifecycle/lifecycle.go",
+      "to": "strings",
+      "source": "internal/lifecycle/lifecycle.go:19"
+    },
+    {
+      "from": "internal/lifecycle/lifecycle.go",
+      "to": "sync/atomic",
+      "source": "internal/lifecycle/lifecycle.go:20"
+    },
+    {
+      "from": "internal/lifecycle/lifecycle.go",
+      "to": "text/template",
+      "source": "internal/lifecycle/lifecycle.go:21"
+    },
+    {
+      "from": "internal/lifecycle/lifecycle.go",
+      "to": "time",
+      "source": "internal/lifecycle/lifecycle.go:22"
+    },
+    {
+      "from": "internal/models/estimate.go",
+      "to": "encoding/json",
+      "source": "internal/models/estimate.go:4"
+    },
+    {
+      "from": "internal/models/estimate.go",
+      "to": "strconv",
+      "source": "internal/models/estimate.go:5"
+    },
+    {
+      "from": "internal/models/estimate.go",
+      "to": "strings",
+      "source": "internal/models/estimate.go:6"
+    },
+    {
+      "from": "internal/models/extract.go",
+      "to": "bytes",
+      "source": "internal/models/extract.go:9"
+    },
+    {
+      "from": "internal/models/extract.go",
+      "to": "encoding/json",
+      "source": "internal/models/extract.go:10"
+    },
+    {
+      "from": "internal/models/extract.go",
+      "to": "fmt",
+      "source": "internal/models/extract.go:11"
+    },
+    {
+      "from": "internal/models/extract.go",
+      "to": "github.com/itchyny/gojq",
+      "source": "internal/models/extract.go:16"
+    },
+    {
+      "from": "internal/models/extract.go",
+      "to": "io",
+      "source": "internal/models/extract.go:12"
+    },
+    {
+      "from": "internal/models/extract.go",
+      "to": "net/http",
+      "source": "internal/models/extract.go:13"
+    },
+    {
+      "from": "internal/models/extract.go",
+      "to": "strings",
+      "source": "internal/models/extract.go:14"
+    },
+    {
+      "from": "internal/models/tracker.go",
+      "to": "context",
+      "source": "internal/models/tracker.go:4"
+    },
+    {
+      "from": "internal/models/tracker.go",
+      "to": "encoding/json",
+      "source": "internal/models/tracker.go:5"
+    },
+    {
+      "from": "internal/models/tracker.go",
+      "to": "errors",
+      "source": "internal/models/tracker.go:6"
+    },
+    {
+      "from": "internal/models/tracker.go",
+      "to": "fmt",
+      "source": "internal/models/tracker.go:7"
+    },
+    {
+      "from": "internal/models/tracker.go",
+      "to": "github.com/itchyny/gojq",
+      "source": "internal/models/tracker.go:16"
+    },
+    {
+      "from": "internal/models/tracker.go",
+      "to": "internal/config/config.go",
+      "source": "internal/models/tracker.go:18"
+    },
+    {
+      "from": "internal/models/tracker.go",
+      "to": "internal/lifecycle/docker.go",
+      "source": "internal/models/tracker.go:19"
+    },
+    {
+      "from": "internal/models/tracker.go",
+      "to": "internal/lifecycle/hostcheck.go",
+      "source": "internal/models/tracker.go:19"
+    },
+    {
+      "from": "internal/models/tracker.go",
+      "to": "internal/lifecycle/lifecycle.go",
+      "source": "internal/models/tracker.go:19"
+    },
+    {
+      "from": "internal/models/tracker.go",
+      "to": "internal/sched/admitall.go",
+      "source": "internal/models/tracker.go:20"
+    },
+    {
+      "from": "internal/models/tracker.go",
+      "to": "internal/sched/broker.go",
+      "source": "internal/models/tracker.go:20"
+    },
+    {
+      "from": "internal/models/tracker.go",
+      "to": "internal/sched/core.go",
+      "source": "internal/models/tracker.go:20"
+    },
+    {
+      "from": "internal/models/tracker.go",
+      "to": "internal/sched/sched.go",
+      "source": "internal/models/tracker.go:20"
+    },
+    {
+      "from": "internal/models/tracker.go",
+      "to": "io",
+      "source": "internal/models/tracker.go:8"
+    },
+    {
+      "from": "internal/models/tracker.go",
+      "to": "log/slog",
+      "source": "internal/models/tracker.go:9"
+    },
+    {
+      "from": "internal/models/tracker.go",
+      "to": "net/http",
+      "source": "internal/models/tracker.go:10"
+    },
+    {
+      "from": "internal/models/tracker.go",
+      "to": "sort",
+      "source": "internal/models/tracker.go:11"
+    },
+    {
+      "from": "internal/models/tracker.go",
+      "to": "strings",
+      "source": "internal/models/tracker.go:12"
+    },
+    {
+      "from": "internal/models/tracker.go",
+      "to": "sync",
+      "source": "internal/models/tracker.go:13"
+    },
+    {
+      "from": "internal/models/tracker.go",
+      "to": "time",
+      "source": "internal/models/tracker.go:14"
+    },
+    {
+      "from": "internal/proxy/proxy.go",
+      "to": "encoding/json",
+      "source": "internal/proxy/proxy.go:7"
+    },
+    {
+      "from": "internal/proxy/proxy.go",
+      "to": "errors",
+      "source": "internal/proxy/proxy.go:8"
+    },
+    {
+      "from": "internal/proxy/proxy.go",
+      "to": "internal/config/config.go",
+      "source": "internal/proxy/proxy.go:16"
+    },
+    {
+      "from": "internal/proxy/proxy.go",
+      "to": "internal/sched/admitall.go",
+      "source": "internal/proxy/proxy.go:17"
+    },
+    {
+      "from": "internal/proxy/proxy.go",
+      "to": "internal/sched/broker.go",
+      "source": "internal/proxy/proxy.go:17"
+    },
+    {
+      "from": "internal/proxy/proxy.go",
+      "to": "internal/sched/core.go",
+      "source": "internal/proxy/proxy.go:17"
+    },
+    {
+      "from": "internal/proxy/proxy.go",
+      "to": "internal/sched/sched.go",
+      "source": "internal/proxy/proxy.go:17"
+    },
+    {
+      "from": "internal/proxy/proxy.go",
+      "to": "log/slog",
+      "source": "internal/proxy/proxy.go:9"
+    },
+    {
+      "from": "internal/proxy/proxy.go",
+      "to": "math",
+      "source": "internal/proxy/proxy.go:10"
+    },
+    {
+      "from": "internal/proxy/proxy.go",
+      "to": "net/http",
+      "source": "internal/proxy/proxy.go:11"
+    },
+    {
+      "from": "internal/proxy/proxy.go",
+      "to": "net/http/httputil",
+      "source": "internal/proxy/proxy.go:12"
+    },
+    {
+      "from": "internal/proxy/proxy.go",
+      "to": "strconv",
+      "source": "internal/proxy/proxy.go:13"
+    },
+    {
+      "from": "internal/proxy/proxy.go",
+      "to": "strings",
+      "source": "internal/proxy/proxy.go:14"
+    },
+    {
+      "from": "internal/sched/admitall.go",
+      "to": "context",
+      "source": "internal/sched/admitall.go:4"
+    },
+    {
+      "from": "internal/sched/admitall.go",
+      "to": "internal/config/config.go",
+      "source": "internal/sched/admitall.go:7"
+    },
+    {
+      "from": "internal/sched/admitall.go",
+      "to": "sync",
+      "source": "internal/sched/admitall.go:5"
+    },
+    {
+      "from": "internal/sched/broker.go",
+      "to": "context",
+      "source": "internal/sched/broker.go:4"
+    },
+    {
+      "from": "internal/sched/broker.go",
+      "to": "log/slog",
+      "source": "internal/sched/broker.go:5"
+    },
+    {
+      "from": "internal/sched/broker.go",
+      "to": "sync",
+      "source": "internal/sched/broker.go:6"
+    },
+    {
+      "from": "internal/sched/broker.go",
+      "to": "time",
+      "source": "internal/sched/broker.go:7"
+    },
+    {
+      "from": "internal/sched/core.go",
+      "to": "errors",
+      "source": "internal/sched/core.go:4"
+    },
+    {
+      "from": "internal/sched/core.go",
+      "to": "fmt",
+      "source": "internal/sched/core.go:5"
+    },
+    {
+      "from": "internal/sched/core.go",
+      "to": "internal/config/config.go",
+      "source": "internal/sched/core.go:10"
+    },
+    {
+      "from": "internal/sched/core.go",
+      "to": "net/http",
+      "source": "internal/sched/core.go:6"
+    },
+    {
+      "from": "internal/sched/core.go",
+      "to": "sort",
+      "source": "internal/sched/core.go:7"
+    },
+    {
+      "from": "internal/sched/core.go",
+      "to": "time",
+      "source": "internal/sched/core.go:8"
+    },
+    {
+      "from": "internal/sched/sched.go",
+      "to": "context",
+      "source": "internal/sched/sched.go:8"
+    },
+    {
+      "from": "internal/sched/sched.go",
+      "to": "fmt",
+      "source": "internal/sched/sched.go:9"
+    },
+    {
+      "from": "internal/sched/sched.go",
+      "to": "internal/config/config.go",
+      "source": "internal/sched/sched.go:12"
+    },
+    {
+      "from": "internal/sched/sched.go",
+      "to": "time",
+      "source": "internal/sched/sched.go:10"
+    }
+  ],
+  "entry_points": [
+    "cmd/gpusched/main.go"
+  ],
+  "config_reads": [
+    {
+      "module": "internal/attrib/docker.go",
+      "sources": [
+        "internal/attrib/docker.go:49"
+      ]
+    }
+  ],
+  "test_imports": [
+    "internal/attrib/attrib.go",
+    "internal/attrib/cgroup.go",
+    "internal/attrib/docker.go",
+    "internal/busy/busy.go",
+    "internal/config/config.go",
+    "internal/gpu/fake.go",
+    "internal/gpu/gpu.go",
+    "internal/gpu/nvml.go",
+    "internal/gpu/nvml_nocgo.go",
+    "internal/gpu/procs.go",
+    "internal/gpu/sampler.go",
+    "internal/learn/learn.go",
+    "internal/lifecycle/docker.go",
+    "internal/lifecycle/hostcheck.go",
+    "internal/lifecycle/lifecycle.go",
+    "internal/models/estimate.go",
+    "internal/models/extract.go",
+    "internal/models/tracker.go",
+    "internal/proxy/proxy.go",
+    "internal/sched/admitall.go",
+    "internal/sched/broker.go",
+    "internal/sched/core.go",
+    "internal/sched/sched.go"
+  ],
+  "declared_packages": [],
+  "imported_packages": [],
+  "churn_90d": {
+    "cmd/gpusched/main.go": 5,
+    "cmd/gpusched/probe.go": 1,
+    "internal/admin/admin.go": 2,
+    "internal/app/app.go": 6,
+    "internal/app/control.go": 2,
+    "internal/app/metrics.go": 3,
+    "internal/app/roots.go": 1,
+    "internal/app/view.go": 3,
+    "internal/attrib/attrib.go": 3,
+    "internal/attrib/cgroup.go": 1,
+    "internal/attrib/docker.go": 1,
+    "internal/busy/busy.go": 2,
+    "internal/config/config.go": 7,
+    "internal/gpu/fake.go": 1,
+    "internal/gpu/gpu.go": 2,
+    "internal/gpu/nvml.go": 1,
+    "internal/gpu/nvml_nocgo.go": 1,
+    "internal/gpu/procs.go": 1,
+    "internal/gpu/sampler.go": 1,
+    "internal/learn/learn.go": 1,
+    "internal/lifecycle/docker.go": 1,
+    "internal/lifecycle/hostcheck.go": 1,
+    "internal/lifecycle/lifecycle.go": 4,
+    "internal/models/estimate.go": 1,
+    "internal/models/extract.go": 1,
+    "internal/models/tracker.go": 3,
+    "internal/proxy/proxy.go": 5,
+    "internal/sched/admitall.go": 2,
+    "internal/sched/broker.go": 5,
+    "internal/sched/core.go": 10,
+    "internal/sched/sched.go": 5
+  },
+  "excluded_dirs": [
+    ".beads",
+    ".git",
+    ".godot",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".venv",
+    ".worktrees",
+    "__pycache__",
+    "__tests__",
+    "dist",
+    "node_modules",
+    "test",
+    "tests",
+    "third_party",
+    "vendor",
+    "venv"
+  ],
+  "clones": []
+}
