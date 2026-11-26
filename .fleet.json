@@ -1,0 +1,13 @@
+{
+  "types": [
+    "web-service",
+    "infrastructure"
+  ],
+  "git_authority": {
+    "commit": "agent",
+    "push_branch": "agent",
+    "push_main": "owner",
+    "merge": "pr",
+    "default_branch": "main"
+  }
+}
