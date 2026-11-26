@@ -250,8 +250,16 @@ model {
 
 views {
   view gpusched_overview of gpusched {
-    title 'GpuScheduler Architecture'
-    include *
-    autoLayout TopBottom
+    title 'GpuScheduler — Request Admission & Proxy Flow'
+    description 'Core VRAM scheduler, HTTP/WS reverse proxy, admin API, multi-model tracker, and managed GPU services.'
+    include gpusched.proxy, gpusched.sched, gpusched.admin, gpusched.models, gpusched.busy, gpusched.learn, gpu_services, state_file, prometheus
+    autoLayout LeftRight
+  }
+
+  view gpusched_host_control of gpusched {
+    title 'GpuScheduler — Host Lifecycle & GPU Attribution'
+    description 'CLI entrypoint, GPU NVML sampler, PID VRAM attribution, and Docker/systemd lifecycle drivers.'
+    include gpusched.cmd_gpusched, gpusched.gpu, gpusched.attrib, gpusched.lifecycle, nvml, procfs, docker_engine, systemd, gpu_services
+    autoLayout LeftRight
   }
 }
