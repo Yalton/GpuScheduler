@@ -17,6 +17,7 @@ import (
 
 	"gpusched/internal/config"
 	"gpusched/internal/models"
+	"gpusched/internal/profiles"
 	"gpusched/internal/sched"
 )
 
@@ -302,5 +303,55 @@ func TestPassthroughSetsLight(t *testing.T) {
 	}
 	if released != 4 {
 		t.Fatalf("released %d tickets, want 4", released)
+	}
+}
+
+func TestProfileSetsPeakAndBodyRestored(t *testing.T) {
+	fs := &fakeSched{}
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		fmt.Fprintf(w, "%d:%s", r.ContentLength, b)
+	}))
+	t.Cleanup(up.Close)
+	u, _ := url.Parse(up.URL)
+	svc := &config.Service{Name: "comfyui", Priority: config.Batch, UpstreamURL: u,
+		Passthrough: []config.Matcher{{Method: http.MethodGet}}}
+	m, err := profiles.New(&config.Profiles{Key: "json:[.prompt[]?.inputs[]? | strings]",
+		Rules: []config.Profile{{Name: "qwen", VRAMMiB: 10000, Within: []string{"q.safetensors"}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := httptest.NewServer(New(svc, fs, slog.New(slog.NewTextHandler(io.Discard, nil)), WithProfiles(m)))
+	t.Cleanup(p.Close)
+
+	for _, tc := range []struct {
+		body string
+		peak int
+	}{
+		{`{"prompt":{"1":{"inputs":{"unet_name":"q.safetensors"}}}}`, 10000},
+		{`{"prompt":{"1":{"inputs":{"unet_name":"wan.safetensors"}}}}`, 0},
+	} {
+		resp, err := http.Post(p.URL+"/prompt", "application/json", strings.NewReader(tc.body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if want := fmt.Sprintf("%d:%s", len(tc.body), tc.body); string(got) != want {
+			t.Errorf("upstream got %q, want %q", got, want)
+		}
+		reqs, _ := fs.snapshot()
+		if last := reqs[len(reqs)-1]; last.PeakMiB != tc.peak {
+			t.Errorf("body %q: admission %+v, want peak %d", tc.body, last, tc.peak)
+		}
+	}
+	// A light GET is not matched.
+	resp, err := http.Get(p.URL + "/queue")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if reqs, _ := fs.snapshot(); reqs[len(reqs)-1].PeakMiB != 0 || !reqs[len(reqs)-1].Light {
+		t.Errorf("GET admission %+v", reqs[len(reqs)-1])
 	}
 }

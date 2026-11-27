@@ -5,11 +5,13 @@ name: gpusched
 
 services:
   gpusched:
-    # Built in this repo (3b17187: 89e, naq, c8d, m83, qrj) and shipped with
-    # docker save | docker load. The previous image, gpusched:ec80454, stays on
-    # mlbox for a revert. Set GPUSCHED_IMAGE in .env next to this file to
-    # switch versions.
-    image: ${GPUSCHED_IMAGE:-gpusched:3b17187}
+    # Built in this repo (d140f9d: profiles, per-workflow reservations) and
+    # shipped with docker save | docker load. The previous image,
+    # gpusched:3b17187, stays on mlbox for a revert, but it cannot read a
+    # gpusched.yaml with a profiles block: revert the config with it
+    # (gpusched.yaml.bak-20261127-pre-profiles). Set GPUSCHED_IMAGE in .env
+    # next to this file to switch versions.
+    image: ${GPUSCHED_IMAGE:-gpusched:d140f9d}
     container_name: gpusched
     restart: unless-stopped
     # NVML reports host PIDs; attribution reads /proc/<pid>/cgroup
@@ -19,14 +21,29 @@ services:
     environment:
       - NVIDIA_DRIVER_CAPABILITIES=utility
     command: ["--config", "/etc/gpusched.yaml"]
+    # LAN and host loopback only. The DOCKER-USER rule also rejects routed
+    # non-LAN sources whose destination is translated to this host address.
     ports:
-      - "8001:8001"     # whisper
-      - "8880:8880"     # kokoro
-      - "8060:8060"     # speaker
-      - "7860:7860"     # a1111
-      - "8188:8188"     # comfyui
-      - "8002:8002"     # acestep
-      - "11434:11434"   # ollama
+      - "192.168.50.210:8001:8001"     # whisper
+      - "127.0.0.1:8001:8001"
+      - "192.168.50.210:8880:8880"     # kokoro
+      - "127.0.0.1:8880:8880"
+      - "192.168.50.210:8060:8060"     # speaker
+      - "127.0.0.1:8060:8060"
+      - "192.168.50.210:8061:8061"     # sound-events
+      - "127.0.0.1:8061:8061"
+      - "192.168.50.210:8188:8188"     # comfyui
+      - "127.0.0.1:8188:8188"
+      - "192.168.50.210:8002:8002"     # acestep
+      - "127.0.0.1:8002:8002"
+      - "192.168.50.210:7870:7870"     # acestep-ui (Gradio)
+      - "127.0.0.1:7870:7870"
+      - "192.168.50.210:8004:8004"     # chatterbox (voice cloning TTS)
+      - "127.0.0.1:8004:8004"
+      - "192.168.50.210:7871:7871"     # breeze (Breeze TTS 2)
+      - "127.0.0.1:7871:7871"
+      - "192.168.50.210:11434:11434"   # ollama
+      - "127.0.0.1:11434:11434"         # Ancilla GPU gateway
       - "127.0.0.1:9400:9400"   # admin: /status, /metrics, start/unload
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock

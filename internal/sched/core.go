@@ -202,12 +202,16 @@ type unitState struct {
 	learned    int
 	inFlight   int
 	extBusy    bool
-	lastEnd    time.Time       // end of the last request or busy period (grace runs from here)
-	lastUsed   time.Time       // LRU key and idle clock
-	skipUntil  time.Time       // eviction skipped after a failed unload
-	backfilled bool            // admitted by backfill and still busy
-	jobStarts  []time.Time     // admit times of the jobs in flight, oldest first
-	jobDurs    []time.Duration // last jobHistory job durations, admit to release
+	lastEnd    time.Time // end of the last request or busy period (grace runs from here)
+	lastUsed   time.Time // LRU key and idle clock
+	skipUntil  time.Time // eviction skipped after a failed unload
+	backfilled bool      // admitted by backfill and still busy
+	// jobPeak: the peak of the jobs admitted since the unit was last idle,
+	// when every one of them matched a profile; 0 means the unit's own peak.
+	// Only meaningful while the unit is starting or busy (effPeak).
+	jobPeak   int
+	jobStarts []time.Time     // admit times of the jobs in flight, oldest first
+	jobDurs   []time.Duration // last jobHistory job durations, admit to release
 	// parked: stopped as far as admission goes, but an http unload action
 	// freed the VRAM and left the process running with what it still holds
 	// (ComfyUI's /free leaves a CUDA context of about 526 MiB). Its remaining
@@ -225,6 +229,7 @@ type queued struct {
 	prio    config.Priority
 	upgrade bool
 	light   bool
+	peak    int // profile peak (Request.PeakMiB); 0 = the unit's peak
 	arrived time.Time
 	expires time.Time
 	// neverSince: since when the request has been unable to ever fit with no
@@ -288,7 +293,11 @@ func used(u *unitState, s VRAMSnapshot) int { return s.UsedMiB[u.cfg.Name] }
 // (gpusched-3rl). Not for a unit that neverFits: it waits at the capacity
 // (it cannot be admitted) until the pinned units shrink or it gets 507.
 func (c *Core) peak(u *unitState, s VRAMSnapshot) int {
-	p := max(u.learned, u.cfg.VRAMMiB)
+	return c.capPeak(u, max(u.learned, u.cfg.VRAMMiB), s)
+}
+
+// capPeak applies peak's caps to p (0 = unknown).
+func (c *Core) capPeak(u *unitState, p int, s VRAMSnapshot) int {
 	capa := c.capacity(s)
 	if pinned := c.pinnedUsed(u, s); u.cfg.VRAMMiB <= s.TotalMiB-c.reserveMiB-pinned {
 		capa -= pinned
@@ -312,10 +321,33 @@ func (u *unitState) active() bool {
 	return u.inFlight > 0 || u.extBusy
 }
 
-// reserved: max(peak, used) for a busy or starting unit, used otherwise.
+// mergePeak combines two job peaks where 0 stands for the unit's own peak:
+// a unit running both kinds of job needs its own peak.
+func mergePeak(a, b int) int {
+	if a == 0 || b == 0 {
+		return 0
+	}
+	return max(a, b)
+}
+
+// jobPeakMiB is a job peak (0 = the unit's own peak) as a capped number.
+func (c *Core) jobPeakMiB(u *unitState, jp int, s VRAMSnapshot) int {
+	if jp == 0 {
+		return c.peak(u, s)
+	}
+	return c.capPeak(u, jp, s)
+}
+
+// effPeak is what a starting or busy unit reserves at least: the peak of
+// the jobs it runs (profiles, design section 4), else its own peak.
+func (c *Core) effPeak(u *unitState, s VRAMSnapshot) int {
+	return c.jobPeakMiB(u, u.jobPeak, s)
+}
+
+// reserved: max(effPeak, used) for a busy or starting unit, used otherwise.
 func (c *Core) reserved(u *unitState, now time.Time, s VRAMSnapshot) int {
 	if u.phase == Starting || u.busy(now) {
-		return max(c.peak(u, s), used(u, s))
+		return max(c.effPeak(u, s), used(u, s))
 	}
 	return used(u, s)
 }
@@ -329,14 +361,23 @@ func (c *Core) headroom(now time.Time, s VRAMSnapshot) int {
 }
 
 // need is what admitting a request to u adds to the reservations.
+//
+// A busy unit already reserves max(effPeak, used). A job whose peak is above
+// the unit's current job peak (a Wan job behind a Qwen-Image job in
+// ComfyUI's queue) needs the difference.
 func (c *Core) need(u *unitState, q *queued, now time.Time, s VRAMSnapshot) int {
 	if u.phase == Starting || u.busy(now) {
-		return 0 // already reserved at max(peak, used)
+		if q.upgrade || q.light {
+			return 0
+		}
+		cur := max(c.effPeak(u, s), used(u, s))
+		nxt := max(c.jobPeakMiB(u, mergePeak(u.jobPeak, q.peak), s), used(u, s))
+		return max(0, nxt-cur)
 	}
 	if u.phase == Loaded && q.upgrade {
 		return 0 // an upgraded connection only needs the unit running
 	}
-	return max(0, c.peak(u, s)-used(u, s))
+	return max(0, c.jobPeakMiB(u, q.peak, s)-used(u, s))
 }
 
 // evictable reports whether u may be unloaded to make room for a request of
@@ -376,7 +417,7 @@ func (c *Core) Enqueue(now time.Time, s VRAMSnapshot, req Request) (uint64, *Rej
 		return 0, &Rejection{Status: http.StatusNotFound, Reason: fmt.Sprintf("unknown service %q", req.Service)}
 	}
 	prio := req.Priority
-	if rej := c.neverFits(u, req.Upgrade, req.Light, s); rej != nil {
+	if rej := c.neverFits(u, req.Upgrade, req.Light, req.PeakMiB, s); rej != nil {
 		return 0, rej
 	}
 	if prio != config.Batch {
@@ -385,7 +426,7 @@ func (c *Core) Enqueue(now time.Time, s VRAMSnapshot, req Request) (uint64, *Rej
 	c.nextID++
 	c.queue = append(c.queue, &queued{
 		id: c.nextID, unit: unit, service: req.Service, model: req.Model, prio: prio, upgrade: req.Upgrade,
-		light: req.Light && !req.Upgrade, arrived: now, expires: now.Add(u.cfg.QueueTimeout),
+		light: req.Light && !req.Upgrade, peak: max(0, req.PeakMiB), arrived: now, expires: now.Add(u.cfg.QueueTimeout),
 	})
 	return c.nextID, nil
 }
@@ -416,12 +457,15 @@ func (c *Core) pinnedUsed(u *unitState, s VRAMSnapshot) int {
 // the VRAM pinned units hold. Foreign VRAM is not counted, because it moves.
 // A light or upgraded request to a loaded unit needs no room and is never
 // refused.
-func (c *Core) neverFits(u *unitState, upgrade, light bool, s VRAMSnapshot) *Rejection {
+func (c *Core) neverFits(u *unitState, upgrade, light bool, profile int, s VRAMSnapshot) *Rejection {
 	if (upgrade || light) && u.phase == Loaded {
 		return nil
 	}
 	pinned := c.pinnedUsed(u, s)
 	p, most := u.cfg.VRAMMiB, s.TotalMiB-c.reserveMiB-pinned
+	if profile > 0 {
+		p = profile
+	}
 	if p <= most {
 		return nil
 	}
@@ -677,7 +721,7 @@ func (c *Core) Evaluate(now time.Time, s VRAMSnapshot) []Decision {
 	}
 	kept = c.queue[:0]
 	for _, q := range c.queue {
-		rej := c.neverFits(c.units[q.unit], q.upgrade, q.light, s)
+		rej := c.neverFits(c.units[q.unit], q.upgrade, q.light, q.peak, s)
 		switch {
 		case rej == nil || unloading:
 			q.neverSince = time.Time{}
@@ -849,6 +893,17 @@ func ahead(queue []*queued, class config.Priority, id uint64, now time.Time) []*
 }
 
 func (c *Core) admit(q *queued, u *unitState, now time.Time, need, room int) {
+	if !q.upgrade && !q.light {
+		if u.phase == Starting || u.busy(now) {
+			u.jobPeak = mergePeak(u.jobPeak, q.peak)
+		} else {
+			u.jobPeak = q.peak
+		}
+	} else if u.phase == Stopped {
+		// A light or upgraded request that starts the unit: its own peak, or
+		// the idle peak it was given (profiles.idle_mib).
+		u.jobPeak = q.peak
+	}
 	if !q.upgrade {
 		u.inFlight++
 		u.jobStarts = append(u.jobStarts, now)
@@ -973,15 +1028,21 @@ func (c *Core) tryBackfill(q *queued, u *unitState, head *queued, now time.Time,
 	if u == h {
 		return false
 	}
-	held := c.peak(h, s)
+	held := c.jobPeakMiB(h, head.peak, s)
 	for _, n := range c.order {
 		o := c.units[n]
 		if o == h {
 			continue
 		}
 		switch {
-		case o == u || (o.backfilled && (o.phase == Starting || o.busy(now))):
-			held += max(c.peak(o, s), used(o, s))
+		case o == u:
+			jp := q.peak
+			if o.phase == Starting || o.busy(now) {
+				jp = mergePeak(o.jobPeak, q.peak)
+			}
+			held += max(c.jobPeakMiB(o, jp, s), used(o, s))
+		case o.backfilled && (o.phase == Starting || o.busy(now)):
+			held += max(c.effPeak(o, s), used(o, s))
 		case o.cfg.Pin || o.phase == Stopped:
 			held += used(o, s)
 		}
@@ -1060,6 +1121,10 @@ func (c *Core) Status(now time.Time, s VRAMSnapshot) Status {
 			}
 		}
 		st.GPU.UsedMiB += used(u, s)
+		jobPeak := 0
+		if u.jobPeak > 0 && (u.phase == Starting || u.busy(now)) {
+			jobPeak = c.effPeak(u, s)
+		}
 		st.Services = append(st.Services, ServiceStatus{
 			Name:         n,
 			Listen:       u.cfg.Listen,
@@ -1067,6 +1132,7 @@ func (c *Core) Status(now time.Time, s VRAMSnapshot) Status {
 			UsedMiB:      used(u, s),
 			PeakMiB:      c.peak(u, s),
 			LearnedMiB:   u.learned,
+			JobPeakMiB:   jobPeak,
 			ReservedMiB:  c.reserved(u, now, s),
 			InFlight:     u.inFlight,
 			Pinned:       u.cfg.Pin,

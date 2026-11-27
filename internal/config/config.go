@@ -86,6 +86,10 @@ type Service struct {
 	// turns it off.
 	Passthrough []Matcher `yaml:"passthrough"`
 	Models      *Models   `yaml:"models"`
+	// Profiles gives a job a smaller reservation than the service's peak
+	// when its request body names only the files of a known light workload
+	// (design section 4). Not with models.
+	Profiles *Profiles `yaml:"profiles"`
 
 	// UpstreamURL is Upstream parsed by Load.
 	UpstreamURL *url.URL `yaml:"-"`
@@ -206,6 +210,33 @@ type Models struct {
 	// (OLLAMA_KV_CACHE_TYPE): f16 (default), q8_0 or q4_0.
 	KVCacheType string         `yaml:"kv_cache_type"`
 	VRAMMiB     map[string]int `yaml:"vram_mib"`
+}
+
+// Profiles reserves less for a job of a service that runs workloads of very
+// different sizes in one process (ComfyUI: a Qwen-Image job needs about
+// 10 GB, a Wan video job the whole GPU). Key is evaluated on the request
+// body and yields the files the job will load (strings, or arrays of them).
+// The first rule whose Within lists every one of them gives the job's peak;
+// a body that yields no files, or any file no rule lists, gets the service's
+// own peak, so an unknown workload is never under-reserved.
+//
+// Jobs lists the requests that submit work (ComfyUI: POST /prompt). With it,
+// every other request (status polls, the web UI, uploads, /free) and every
+// light or upgraded one is not a job and reserves IdleMiB, what the process
+// holds with no models loaded: starting ComfyUI from its web UI then no
+// longer clears the GPU for a Wan job nobody submitted. Without Jobs (or
+// with IdleMiB 0), they get the service's own peak as before.
+type Profiles struct {
+	Key     string    `yaml:"key"` // json:<jq expression> into the request body
+	Rules   []Profile `yaml:"rules"`
+	Jobs    []Matcher `yaml:"jobs"`
+	IdleMiB int       `yaml:"idle_mib"`
+}
+
+type Profile struct {
+	Name    string   `yaml:"name"`
+	VRAMMiB int      `yaml:"vram_mib"`
+	Within  []string `yaml:"within"`
 }
 
 type Loaded struct {
@@ -428,6 +459,51 @@ func (c *Config) validate() error {
 			for model, mib := range m.VRAMMiB {
 				if mib < 0 {
 					fail("%s.models.vram_mib[%q]: must not be negative", at, model)
+				}
+			}
+		}
+		if p := s.Profiles; p != nil {
+			if s.Models != nil {
+				fail("%s.profiles: not supported together with models", at)
+			}
+			if expr, ok := strings.CutPrefix(p.Key, "json:"); !ok {
+				fail("%s.profiles.key: %q: want json:<expression>", at, p.Key)
+			} else if _, err := gojq.Parse(expr); err != nil {
+				fail("%s.profiles.key: %v", at, err)
+			}
+			if len(p.Rules) == 0 {
+				fail("%s.profiles.rules: at least one rule is required", at)
+			}
+			if p.IdleMiB < 0 {
+				fail("%s.profiles.idle_mib: must not be negative", at)
+			}
+			if p.IdleMiB > 0 && len(p.Jobs) == 0 {
+				fail("%s.profiles.idle_mib: needs profiles.jobs (which requests are jobs)", at)
+			}
+			for i := range p.Jobs {
+				m := &p.Jobs[i]
+				m.Method = strings.ToUpper(m.Method)
+				switch {
+				case m.Method == "" && m.Path == "":
+					fail("%s.profiles.jobs[%d]: needs method, path or both", at, i)
+				case m.Path != "" && !strings.HasPrefix(m.Path, "/"):
+					fail("%s.profiles.jobs[%d].path: must start with /", at, i)
+				}
+			}
+			names := map[string]bool{}
+			for i, r := range p.Rules {
+				switch {
+				case r.Name == "":
+					fail("%s.profiles.rules[%d].name: required", at, i)
+				case names[r.Name]:
+					fail("%s.profiles.rules[%d].name: %q used twice", at, i, r.Name)
+				}
+				names[r.Name] = true
+				if r.VRAMMiB <= 0 {
+					fail("%s.profiles.rules[%d].vram_mib: must be positive", at, i)
+				}
+				if len(r.Within) == 0 {
+					fail("%s.profiles.rules[%d].within: at least one file is required", at, i)
 				}
 			}
 		}

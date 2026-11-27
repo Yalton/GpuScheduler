@@ -9,11 +9,24 @@ GPU services and Ollama. It replaced Traefik + Sablier on 2026-10-12
 | 8001 | Whisper | `whisper-api:8000` |
 | 8880 | Kokoro TTS | `kokoro-tts:8880` |
 | 8060 | speaker-inference | `speaker-inference:8060` |
-| 7860 | A1111 | `webui-docker-auto-1:7860` |
 | 8188 | ComfyUI / Wan2.2 | `wan22-comfyui:8188` |
 | 8002 | ACE-Step | `acestep:8001` |
+| 7870 | ACE-Step Gradio UI | `acestep-ui:7860` |
+| 8004 | Chatterbox TTS (voice cloning) | `chatterbox-tts:8004` |
 | 11434 | Ollama | `ollama-ollama-1:11434` |
 | 127.0.0.1:9400 | gpusched admin (`/status`, `/metrics`) | |
+
+The service ports are published on `192.168.50.210` and `127.0.0.1` only.
+The loopback publication keeps local callers such as the Ancilla gateway
+working. `gpusched-lan-firewall.service` installs a `DOCKER-USER` rule that
+rejects traffic to those published ports from outside `192.168.50.0/24`.
+This also covers routed traffic that reaches mlbox's LAN address through NAT;
+UFW's `INPUT` rules alone do not cover Docker's forwarded traffic. No
+gpusched port is published on IPv6. A Docker service drop-in requires the
+firewall unit to succeed before Docker starts publishing ports.
+UFW allows `11434/tcp` only from `192.168.50.0/24`; its former IPv4 and
+IPv6 `Anywhere` allowances were removed. Keep that UFW rule scoped to the
+LAN when updating the host firewall.
 
 The Ancilla GPU gateway (user unit `ancilla-gpu-gateway.service`, `:11436`) is
 unchanged. Its upstream `127.0.0.1:11434` now reaches gpusched. Open WebUI
@@ -27,6 +40,9 @@ talks to Ollama through Ancilla (`host.docker.internal:11436`).
 | `compose.yaml` | `~/Documents/Docker/gpusched/compose.yaml` |
 | `rollback.sh` | `~/Documents/Docker/gpusched/rollback.sh` |
 | `smoke.sh` | `~/Documents/Docker/gpusched/smoke.sh` (one request per service) |
+| `gpusched-lan-firewall` | `/usr/local/sbin/gpusched-lan-firewall` |
+| `gpusched-lan-firewall.service` | `/etc/systemd/system/gpusched-lan-firewall.service` |
+| `docker-gpusched-firewall.conf` | `/etc/systemd/system/docker.service.d/10-gpusched-lan-firewall.conf` |
 
 Files changed outside that directory (originals in
 `~/gpusched-backup-20261012T204905Z/files/<absolute path>`, with a preflight
@@ -58,8 +74,10 @@ curl -s -X POST '127.0.0.1:9400/services/ollama/unload?model=qwen3:14b'
 bash ~/Documents/Docker/gpusched/smoke.sh kokoro whisper  # or no args for all
 ```
 
-Services start on the first request and stop after 30 min idle, or sooner
-when another request needs the VRAM. A request that waits gets an
+Services start on the first request and stop after 30 min idle (Whisper:
+90 min, because dictation uses it all day), or sooner when another request
+needs the VRAM. Whisper's own idle timer is off (`ASR_IDLE_TIMEOUT=0` in
+`~/Documents/Docker/Whisper_API/.env`), so gpusched's is the only one. A request that waits gets an
 `X-GPU-Wait-Ms` response header. Whisper, Kokoro and speaker give up with
 `503` after 35 s in the queue. Whisper, Kokoro, speaker and Ollama stay busy
 for 10 s after their last request (`busy.grace`), the web UIs (A1111,
@@ -74,7 +92,14 @@ reservation (`passthrough`, gpusched-ckd), so status polls never queue.
 # on the workstation, in this repo
 docker build -t gpusched:<tag> .
 docker save gpusched:<tag> | gzip -1 | ssh yalt@192.168.50.210 'gunzip | docker load'
-scp deploy/mlbox/{gpusched.yaml,compose.yaml,rollback.sh,smoke.sh} yalt@192.168.50.210:Documents/Docker/gpusched/
+scp deploy/mlbox/{gpusched.yaml,compose.yaml,rollback.sh,smoke.sh,gpusched-lan-firewall,gpusched-lan-firewall.service,docker-gpusched-firewall.conf} yalt@192.168.50.210:Documents/Docker/gpusched/
+# on mlbox as ansible_admin (with passwordless sudo):
+sudo install -m 0755 /home/yalt/Documents/Docker/gpusched/gpusched-lan-firewall /usr/local/sbin/
+sudo install -m 0644 /home/yalt/Documents/Docker/gpusched/gpusched-lan-firewall.service /etc/systemd/system/
+sudo install -d -m 0755 /etc/systemd/system/docker.service.d
+sudo install -m 0644 /home/yalt/Documents/Docker/gpusched/docker-gpusched-firewall.conf /etc/systemd/system/docker.service.d/10-gpusched-lan-firewall.conf
+sudo systemctl daemon-reload
+sudo systemctl enable --now gpusched-lan-firewall.service
 # on mlbox
 cd ~/Documents/Docker/gpusched
 echo GPUSCHED_IMAGE=gpusched:<tag> > .env   # or edit the default in compose.yaml
@@ -85,6 +110,24 @@ docker compose up -d
 Restarting gpusched does not touch the services: it reconciles with the
 running containers and Ollama's `/api/ps` at startup. Learned peaks live in
 the `gpusched_gpusched-state` volume.
+
+### Reverting the profiles update (2026-11-27)
+
+`gpusched:d140f9d` added `profiles` (per-workflow reservations, design
+section 4). `gpusched:3b17187` cannot parse a config with a `profiles`
+block, so image and config go back together. ComfyUI's `--reserve-vram 9`
+is independent: keep it or drop it.
+
+```bash
+cd ~/Documents/Docker/gpusched
+cp gpusched.yaml.bak-20261127-pre-profiles gpusched.yaml
+cp compose.yaml.bak-20261127-pre-profiles compose.yaml
+echo GPUSCHED_IMAGE=gpusched:3b17187 > .env
+docker compose up -d
+# optional: ComfyUI without --reserve-vram (recreate only while it is idle)
+cd ~/Documents/Docker/Wan2.2-TI2V-5B
+cp .env.bak-20261127-reservevram .env && docker compose up -d --no-start
+```
 
 ## Switch (what was done on 2026-10-12)
 
