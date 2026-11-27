@@ -1,0 +1,21 @@
+#!/bin/sh
+set -eu
+
+# Docker publishes ports through NAT before UFW's INPUT rules. Filter the
+# original destination in DOCKER-USER so routed traffic cannot bypass the
+# LAN-only published bindings.
+PORTS=7870,7871,8001,8002,8004,8060,8188,8880,11434
+
+# At boot, install the policy before Docker starts publishing ports. Docker
+# later attaches its FORWARD jump to this chain without removing user rules.
+iptables -w -N DOCKER-USER 2>/dev/null || true
+
+if ! iptables -w -C DOCKER-USER -p tcp -m multiport --dports "$PORTS" \
+    -m conntrack --ctorigdst 192.168.50.210 --ctdir ORIGINAL \
+    ! -s 192.168.50.0/24 \
+    -j REJECT --reject-with tcp-reset 2>/dev/null; then
+    iptables -w -I DOCKER-USER 1 -p tcp -m multiport --dports "$PORTS" \
+        -m conntrack --ctorigdst 192.168.50.210 --ctdir ORIGINAL \
+        ! -s 192.168.50.0/24 \
+        -j REJECT --reject-with tcp-reset
+fi

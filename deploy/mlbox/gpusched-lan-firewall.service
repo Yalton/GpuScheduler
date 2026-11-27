@@ -1,0 +1,12 @@
+[Unit]
+Description=Limit mlbox gpusched published ports to LAN sources
+Before=docker.service
+PartOf=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/gpusched-lan-firewall
+
+[Install]
+WantedBy=docker.service

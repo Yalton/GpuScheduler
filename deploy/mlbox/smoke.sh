@@ -6,7 +6,7 @@
 set -u
 H=${H:-127.0.0.1}
 P_KOKORO=${P_KOKORO:-8880}; P_WHISPER=${P_WHISPER:-8001}; P_SPEAKER=${P_SPEAKER:-8060}
-P_A1111=${P_A1111:-7860}; P_COMFYUI=${P_COMFYUI:-8188}; P_ACESTEP=${P_ACESTEP:-8002}
+P_COMFYUI=${P_COMFYUI:-8188}; P_ACESTEP=${P_ACESTEP:-8002}
 P_OLLAMA=${P_OLLAMA:-11434}
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 WAV=/tmp/gpusched-smoke.wav
@@ -37,13 +37,6 @@ speaker() {
     -F "audio=@$WAV" "http://$H:$P_SPEAKER/diarize")
   unset key
   report speaker "$c" "$(hdr "$T/h")" "body=$(head -c 120 "$T/b")"
-}
-
-a1111() {
-  local c; c=$(curl -s -m 300 -o "$T/b" -D "$T/h" -w '%{http_code}' -H 'Content-Type: application/json' \
-    -d '{"prompt":"a red balloon in a blue sky","steps":20,"width":512,"height":512}' \
-    "http://$H:$P_A1111/sdapi/v1/txt2img")
-  report a1111 "$c" "$(hdr "$T/h")" "images=$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["images"]))' "$T/b" 2>/dev/null)"
 }
 
 comfyui() {
@@ -88,6 +81,6 @@ ollama() {
   report ollama-gen "$c" "$(hdr "$T/h")" "response=$(python3 -c 'import json,sys; print(repr(json.load(open(sys.argv[1]))["response"][:40]))' "$T/b" 2>/dev/null)"
 }
 
-for s in "${@:-kokoro whisper speaker a1111 comfyui acestep ollama}"; do
+for s in "${@:-kokoro whisper speaker comfyui acestep ollama}"; do
   for x in $s; do "$x"; done
 done
