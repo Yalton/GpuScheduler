@@ -244,14 +244,62 @@ as installed. Models in `vram_mib` are checked too (one may have been
 removed from the server). Model-less requests and models listed by
 `/api/ps` are not checked.
 
+**Profiles (per-job peaks).** One process can run workloads of very
+different sizes: ComfyUI runs a Qwen-Image 2.1 job in about 10 GB and a Wan
+video job in the whole GPU. A single `vram_mib` must cover the largest, so
+every small job evicted everything else. `profiles` gives a job its own peak
+from its request body:
+
+```yaml
+comfyui:
+  vram_mib: 23400
+  profiles:
+    # every model file the workflow in POST /prompt names
+    key: 'json:[.prompt[]?.inputs? // {} | .[] | strings | select(test("\\.(safetensors|ckpt|pt|pth|bin|gguf|sft)$"))]'
+    jobs: [{ method: POST, path: /prompt }, { method: POST, path: /api/prompt }]
+    idle_mib: 1024                 # ComfyUI with no model loaded holds ~526
+    rules:
+      - name: qwen-image-2.1
+        vram_mib: 10000
+        within: [qwen_image_2.1_int8_convrot.safetensors, qwen3vl_8b_fp8_scaled.safetensors, qwen_image_2.1_vae_bf16.safetensors]
+```
+
+`jobs` (matchers as in `passthrough`) lists the requests that submit work;
+with `idle_mib`, every other request, and every light or upgraded one,
+reserves `idle_mib` instead of the service's peak. Without it, opening
+ComfyUI's web UI on a stopped ComfyUI (a GET, then its WebSocket) cleared
+the GPU for a Wan job nobody had submitted, and a Qwen job sent within the
+following grace stayed at the full peak.
+
+The key yields strings or arrays of strings. The first rule whose `within`
+lists every one of them gives the job's peak. A body that yields nothing,
+is not JSON, is over 16 MiB, or names any file no rule lists gets the
+service's own peak, so an unknown workload is never under-reserved. Light
+and upgraded requests are not matched. Not with `models`.
+
+A unit remembers the peak of the jobs admitted since it was last idle (its
+job peak): a profile peak while every job matched a profile, else its own
+peak. A busy or starting unit reserves `max(job peak, used)`, and a job
+whose peak is above the current job peak (a Wan job queued behind a Qwen
+job) needs the difference. The job peak resets with the next admission once
+the unit is idle. Profile peaks are not learned: ComfyUI under `--lowvram`
+caches models in whatever is free, so what it holds is not what a job needs
+(measured on mlbox 2026-11-27: the same Qwen job ran at the same speed with
+3.7 GB or 20 GB free). Give such a service a fixed margin instead
+(ComfyUI's `--reserve-vram`) so that what it holds beside a profile job
+leaves room for the services meant to run with it. `/status` shows the job
+peak as `job_peak_mib`.
+
 ## 5. Admission, eviction and queueing
 
 Definitions, per GPU:
 
 - `used(s)`: VRAM that service `s` holds now (from NVML).
-- `peak(s)`: the expected peak: max(learned peak, `vram_mib`).
+- `peak(s)`: the expected peak: max(learned peak, `vram_mib`), or for a job
+  that matched a profile, the profile's peak (section 4).
 - `reserved(s)`: for a busy service (requests in flight, the busy probe, or
-  within `busy.grace`), `max(peak(s), used(s))`; for an idle one, `used(s)`.
+  within `busy.grace`), `max(peak(s), used(s))`, with the job peak of its
+  current jobs as `peak(s)`; for an idle one, `used(s)`.
 - `headroom = total − reserve_mib − foreign − Σ reserved(s)`.
 
 A request for service X (or Ollama model X) is admitted when

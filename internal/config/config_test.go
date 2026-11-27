@@ -133,6 +133,16 @@ services:
 		{"models context length", "services:\n  a: {listen: ':1', upstream: 'http://a:1', lifecycle: {driver: none}, models: {key: json:.model, unload: {http: {path: /x}}, context_length: -1}}\n", "models.context_length: must not be negative"},
 		{"models kv cache type", "services:\n  a: {listen: ':1', upstream: 'http://a:1', lifecycle: {driver: none}, models: {key: json:.model, unload: {http: {path: /x}}, kv_cache_type: q5_1}}\n", "models.kv_cache_type"},
 		{"passthrough unknown key", svc + "    passthrough: [{prefix: /x}]\n", "field prefix not found"},
+		{"profiles key", svc + "    profiles: {key: .a, rules: [{name: q, vram_mib: 1, within: [x]}]}\n", "profiles.key"},
+		{"profiles bad expr", svc + "    profiles: {key: 'json:[', rules: [{name: q, vram_mib: 1, within: [x]}]}\n", "profiles.key:"},
+		{"profiles no rules", svc + "    profiles: {key: json:.a}\n", "at least one rule"},
+		{"profiles rule name", svc + "    profiles: {key: json:.a, rules: [{vram_mib: 1, within: [x]}]}\n", "rules[0].name: required"},
+		{"profiles duplicate name", svc + "    profiles: {key: json:.a, rules: [{name: q, vram_mib: 1, within: [x]}, {name: q, vram_mib: 1, within: [y]}]}\n", "used twice"},
+		{"profiles vram", svc + "    profiles: {key: json:.a, rules: [{name: q, within: [x]}]}\n", "vram_mib: must be positive"},
+		{"profiles within", svc + "    profiles: {key: json:.a, rules: [{name: q, vram_mib: 1}]}\n", "within: at least one file"},
+		{"profiles idle without jobs", svc + "    profiles: {key: json:.a, idle_mib: 1024, rules: [{name: q, vram_mib: 1, within: [x]}]}\n", "idle_mib: needs profiles.jobs"},
+		{"profiles jobs path", svc + "    profiles: {key: json:.a, jobs: [{path: prompt}], rules: [{name: q, vram_mib: 1, within: [x]}]}\n", "jobs[0].path: must start with /"},
+		{"profiles with models", "services:\n  a: {listen: ':1', upstream: 'http://a:1', lifecycle: {driver: none}, models: {key: json:.model, unload: {http: {path: /x}}}, profiles: {key: json:.a, rules: [{name: q, vram_mib: 1, within: [x]}]}}\n", "not supported together with models"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -271,5 +281,27 @@ services:
 	}
 	if d := c.Services["a"].Busy.Probe.Timeout.Duration; d != time.Minute {
 		t.Errorf("timeout = %v, want 1m", d)
+	}
+}
+
+func TestProfiles(t *testing.T) {
+	c, err := Parse([]byte(`
+services:
+  comfyui:
+    listen: ":8188"
+    upstream: "http://c:8188"
+    lifecycle: { driver: docker, container: c }
+    vram_mib: 23400
+    profiles:
+      key: 'json:[.prompt[]?.inputs[]? | strings]'
+      rules:
+        - { name: qwen-image-2.1, vram_mib: 10000, within: [a.safetensors, b.safetensors] }
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := c.Services["comfyui"].Profiles
+	if p == nil || len(p.Rules) != 1 || p.Rules[0].VRAMMiB != 10000 || len(p.Rules[0].Within) != 2 {
+		t.Fatalf("profiles = %+v", p)
 	}
 }

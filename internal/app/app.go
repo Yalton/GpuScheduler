@@ -26,6 +26,7 @@ import (
 	"gpusched/internal/learn"
 	"gpusched/internal/lifecycle"
 	"gpusched/internal/models"
+	"gpusched/internal/profiles"
 	"gpusched/internal/proxy"
 	"gpusched/internal/sched"
 )
@@ -197,6 +198,15 @@ func New(cfg *config.Config, deps Deps) (*App, error) {
 		if tr := a.trackers[name]; tr != nil {
 			opts = append(opts, proxy.WithModels(tr))
 			s = pollOnRelease{Scheduler: a.broker, tr: tr}
+		}
+		if pc := cfg.Services[name].Profiles; pc != nil {
+			m, err := profiles.New(pc)
+			if err != nil {
+				a.cancel()
+				a.broker.Close()
+				return nil, fmt.Errorf("service %s: %w", name, err)
+			}
+			opts = append(opts, proxy.WithProfiles(m))
 		}
 		a.services[name] = proxy.New(cfg.Services[name], s, a.log, opts...)
 	}

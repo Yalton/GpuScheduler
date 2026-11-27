@@ -45,7 +45,14 @@ services:
     upstream: "http://whisper-api:8000"
     lifecycle: { driver: docker, container: whisper-api }
     ready: { path: /docs }
-    vram_mib: 18800           # Parakeet 13811 on a 20-min chunk + Whisper large-v3 ~4500 resident (2026-10-25)
+    # Dictation and short clips: Whisper large-v3 peaks at 5386 (learned,
+    # 2026-11-27); the 30-day max was 9880 (2026-11-16). Was 18800, sized for
+    # a 20-min Parakeet chunk (13811) on top of Whisper, which kept ComfyUI
+    # and whisper from ever sharing the GPU. A long Parakeet job now raises
+    # the learned peak and waits for, or evicts, ComfyUI as before
+    # (owner decision 2026-11-27). Fits beside a ComfyUI job that leaves
+    # --reserve-vram 9 (see comfyui).
+    vram_mib: 6000
     priority: interactive
     queue_timeout: 35s
     busy: { grace: 10s }
@@ -180,6 +187,29 @@ services:
     # (2026-10-15). Learned peak 23226 still sets the actual reservation.
     vram_mib: 23400           # 23056 on the smoke workflow, even with --lowvram
     priority: batch
+    # Profiles (docs/design.md section 4): a job whose workflow loads only
+    # the files of a rule reserves that rule's peak, not 23400. Any other
+    # model file (a LoRA, Wan, Qwen-Edit) gets the full peak. Qwen-Image 2.1
+    # at 2048x1152 ran at full speed (31-35 s) with 3.7 GB to 20 GB free
+    # (2026-11-27, --lowvram streams what does not fit); 10000 leaves room
+    # for its working set. ComfyUI runs with --reserve-vram 9
+    # (COMFY_EXTRA_ARGS in ~/Documents/Docker/Wan2.2-TI2V-5B/.env), so its
+    # model cache keeps ComfyUI at or under about 15 GB (measured 14960 with Qwen, 14744 with the Wan smoke job, which ran no slower), so whisper (6000) fits beside a running job.
+    profiles:
+      # Only a workflow submission is a job. Anything else (the web UI's
+      # page loads and WebSocket, uploads, /free) reserves what ComfyUI holds
+      # with no model loaded (about 526 MiB), so opening the UI does not
+      # evict whisper.
+      jobs: [{ method: POST, path: /prompt }, { method: POST, path: /api/prompt }]
+      idle_mib: 1024
+      key: 'json:[.prompt[]?.inputs? // {} | .[] | strings | select(test("\\.(safetensors|ckpt|pt|pth|bin|gguf|sft)$"))]'
+      rules:
+        - name: qwen-image-2.1
+          vram_mib: 10000
+          within:
+            - qwen_image_2.1_int8_convrot.safetensors
+            - qwen3vl_8b_fp8_scaled.safetensors
+            - qwen_image_2.1_vae_bf16.safetensors
     busy:
       # Jobs run after POST /prompt returns.
       probe: { path: /queue, expr: '(.queue_running + .queue_pending) | length > 0' }

@@ -37,6 +37,14 @@ type ModelLookup interface {
 	Lookup(r *http.Request) (model string, unknown bool)
 }
 
+// ProfileMatcher picks a request's own peak (internal/profiles): a job's
+// from its body, or the idle peak for a request that is not a job. light is
+// true for a light or upgraded request. It must leave r.Body readable from
+// the start. 0 means the service's peak.
+type ProfileMatcher interface {
+	Peak(r *http.Request, light bool) (peak int, name string)
+}
+
 // Option configures a Handler.
 type Option func(*Handler)
 
@@ -44,13 +52,18 @@ type Option func(*Handler)
 // block.
 func WithModels(m ModelResolver) Option { return func(h *Handler) { h.models = m } }
 
+// WithProfiles sets sched.Request.PeakMiB from m, for a service with a
+// profiles block.
+func WithProfiles(m ProfileMatcher) Option { return func(h *Handler) { h.profiles = m } }
+
 // Handler proxies one service.
 type Handler struct {
-	svc    *config.Service
-	sched  sched.Scheduler
-	log    *slog.Logger
-	rp     *httputil.ReverseProxy
-	models ModelResolver
+	svc      *config.Service
+	sched    sched.Scheduler
+	log      *slog.Logger
+	rp       *httputil.ReverseProxy
+	models   ModelResolver
+	profiles ProfileMatcher
 }
 
 func New(svc *config.Service, s sched.Scheduler, log *slog.Logger, opts ...Option) *Handler {
@@ -100,6 +113,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			req.Light = req.Light || unknown
 		} else {
 			req.Model = h.models.Model(r)
+		}
+	}
+	if h.profiles != nil {
+		req.PeakMiB, req.Profile = h.profiles.Peak(r, req.Upgrade || req.Light)
+		if req.Profile != "" && req.Profile != "idle" {
+			h.log.Info("profile", "path", r.URL.Path, "profile", req.Profile, "peak_mib", req.PeakMiB)
 		}
 	}
 

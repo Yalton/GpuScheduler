@@ -131,8 +131,9 @@ func (s *sim) eval() {
 			}
 			s.running[d.ID] = true
 			// The job allocates its peak, or, if that is above the whole GPU
-			// (peak capped, gpusched-72u.9 and -3rl), runs in what it has.
-			s.used[d.Unit] = min(specs[d.Unit].peak, s.c.peak(s.c.units[d.Unit], s.snap()))
+			// (peak capped, gpusched-72u.9 and -3rl), runs in what it has. A
+			// profile job allocates its profile's peak.
+			s.used[d.Unit] = min(specs[d.Unit].peak, s.c.effPeak(s.c.units[d.Unit], s.snap()))
 		case DecideReject:
 			s.rejected[d.ID] = d.Rejection
 		case DecideStart:

@@ -26,6 +26,11 @@ type Request struct {
 	// neither makes the unit busy nor restarts its grace. Otherwise it is
 	// admitted like any other request, since it has to start the unit.
 	Light bool
+	// PeakMiB is the job's own peak when the service's profiles matched its
+	// body (design section 4), 0 for the unit's peak. Profile names the rule,
+	// for logs.
+	PeakMiB int
+	Profile string
 }
 
 // Ticket is an admission. The caller must call Release once the request has
@@ -68,15 +73,18 @@ type GPUStatus struct {
 }
 
 type ServiceStatus struct {
-	Name        string `json:"name"`
-	Listen      string `json:"listen"`
-	State       string `json:"state"` // stopped, parked, starting, idle, busy, unloading, unknown
-	UsedMiB     int    `json:"used_mib"`
-	PeakMiB     int    `json:"peak_mib"`
-	LearnedMiB  int    `json:"learned_mib,omitempty"`
-	ReservedMiB int    `json:"reserved_mib"`
-	InFlight    int    `json:"in_flight"`
-	Pinned      bool   `json:"pinned,omitempty"`
+	Name       string `json:"name"`
+	Listen     string `json:"listen"`
+	State      string `json:"state"` // stopped, parked, starting, idle, busy, unloading, unknown
+	UsedMiB    int    `json:"used_mib"`
+	PeakMiB    int    `json:"peak_mib"`
+	LearnedMiB int    `json:"learned_mib,omitempty"`
+	// JobPeakMiB is the profile peak the unit's current jobs reserve
+	// (design section 4), when it is starting or busy with profile jobs only.
+	JobPeakMiB  int  `json:"job_peak_mib,omitempty"`
+	ReservedMiB int  `json:"reserved_mib"`
+	InFlight    int  `json:"in_flight"`
+	Pinned      bool `json:"pinned,omitempty"`
 	// WaitEstimate is how long a new interactive request would wait (queue
 	// plus recent job times); 0 when nothing is in the way or unknown.
 	WaitEstimate time.Duration `json:"wait_estimate_ns,omitempty"`
