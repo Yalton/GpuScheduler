@@ -5,11 +5,13 @@ name: gpusched
 
 services:
   gpusched:
-    # Built in this repo (3b17187: 89e, naq, c8d, m83, qrj) and shipped with
-    # docker save | docker load. The previous image, gpusched:ec80454, stays on
-    # mlbox for a revert. Set GPUSCHED_IMAGE in .env next to this file to
-    # switch versions.
-    image: ${GPUSCHED_IMAGE:-gpusched:3b17187}
+    # Built in this repo (d140f9d: profiles, per-workflow reservations) and
+    # shipped with docker save | docker load. The previous image,
+    # gpusched:3b17187, stays on mlbox for a revert, but it cannot read a
+    # gpusched.yaml with a profiles block: revert the config with it
+    # (gpusched.yaml.bak-20261127-pre-profiles). Set GPUSCHED_IMAGE in .env
+    # next to this file to switch versions.
+    image: ${GPUSCHED_IMAGE:-gpusched:d140f9d}
     container_name: gpusched
     restart: unless-stopped
     # NVML reports host PIDs; attribution reads /proc/<pid>/cgroup
@@ -28,6 +30,8 @@ services:
       - "127.0.0.1:8880:8880"
       - "192.168.50.210:8060:8060"     # speaker
       - "127.0.0.1:8060:8060"
+      - "192.168.50.210:8061:8061"     # sound-events
+      - "127.0.0.1:8061:8061"
       - "192.168.50.210:8188:8188"     # comfyui
       - "127.0.0.1:8188:8188"
       - "192.168.50.210:8002:8002"     # acestep

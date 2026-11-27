@@ -111,6 +111,24 @@ Restarting gpusched does not touch the services: it reconciles with the
 running containers and Ollama's `/api/ps` at startup. Learned peaks live in
 the `gpusched_gpusched-state` volume.
 
+### Reverting the profiles update (2026-11-27)
+
+`gpusched:d140f9d` added `profiles` (per-workflow reservations, design
+section 4). `gpusched:3b17187` cannot parse a config with a `profiles`
+block, so image and config go back together. ComfyUI's `--reserve-vram 9`
+is independent: keep it or drop it.
+
+```bash
+cd ~/Documents/Docker/gpusched
+cp gpusched.yaml.bak-20261127-pre-profiles gpusched.yaml
+cp compose.yaml.bak-20261127-pre-profiles compose.yaml
+echo GPUSCHED_IMAGE=gpusched:3b17187 > .env
+docker compose up -d
+# optional: ComfyUI without --reserve-vram (recreate only while it is idle)
+cd ~/Documents/Docker/Wan2.2-TI2V-5B
+cp .env.bak-20261127-reservevram .env && docker compose up -d --no-start
+```
+
 ## Switch (what was done on 2026-10-12)
 
 1. Preflight and backup: record `docker ps -a`, `docker network ls`,
