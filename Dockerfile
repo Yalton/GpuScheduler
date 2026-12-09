@@ -29,7 +29,7 @@
 # Config: /etc/gpusched.yaml. State (learned footprints): /var/lib/gpusched.
 
 # go-nvml needs cgo, so build on glibc and run on glibc.
-FROM golang:1.26.8-bookworm@sha256:dc9ad6c05acc7a88e5b71bde60a5fe3bd4b9f0db209011711b464107438a8107 AS build
+FROM golang:1.26.12-bookworm@sha256:3b99e9aac875be108f84977411858dff8155b1ee26f154a4c025139f7b3353ff AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
