@@ -18,7 +18,7 @@ Kokoro (1.3 GB) does not fit next to a running Wan job (23.5 GB), and Whisper
 (5.6 GB) does not fit next to ACE-Step (18.8 GB): the capacity is 24 564 −
 512 reserve − about 600 resident. A Wan smoke job takes about 25 s and an
 ACE-Step song about 90 s, so a TTS or transcription call that arrives during
-one waits that long, or gets a 503 after its 35 s `queue_timeout`. Overflow
+one waits that long (gpusched has no queue deadline). Overflow
 removes exactly that wait, and nothing else. Whether it happens often enough
 to matter is the first question (section 9).
 
@@ -229,8 +229,8 @@ whisper, ollama/mxbai-embed-large, speaker):
 Proposed threshold: build overflow only if the qualifying units together see
 at least 5 waits over 10 s per week, or any 503. Below that, close this bead
 as not needed. In between, two cheaper fixes may be enough: a longer
-`queue_timeout` for the interactive services (no more 503s, just a slower
-answer), or moving Kokoro to mediabox permanently, as it was from August to
+no queue deadline for the interactive services (now the default: no 503s,
+just a slower answer), or moving Kokoro to mediabox permanently, as it was from August to
 October, which costs the 4090 nothing but makes every TTS call a little slower.
 
 ## 10. What mediabox looks like today (2026-10-12)
@@ -312,7 +312,7 @@ tests named.
 ## 12. Decisions for the owner
 
 1. Build at all: only if the section 9 numbers pass the threshold. The
-   alternatives are a longer `queue_timeout` or moving Kokoro to mediabox
+   alternatives are the queue wait with no deadline (now the default) or moving Kokoro to mediabox
    for good.
 2. Remote targets are always another gpusched (no static-limit mode).
 3. NVENC policy: no overflow while any transcode runs (proposed), or only a

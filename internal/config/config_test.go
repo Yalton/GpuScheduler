@@ -19,8 +19,8 @@ func TestLoadFull(t *testing.T) {
 	if w.Name != "whisper" || w.VRAMMiB != 5500 || w.Priority != Interactive {
 		t.Errorf("whisper = %+v", w)
 	}
-	if w.QueueTimeout.Duration != 35*time.Second {
-		t.Errorf("whisper queue_timeout = %v, want 35s", w.QueueTimeout)
+	if w.QueueTimeout.Duration != 2*time.Hour {
+		t.Errorf("whisper queue_timeout = %v, want 2h", w.QueueTimeout)
 	}
 	if w.IdleStopAfter.Duration != 30*time.Minute || w.StartTimeout.Duration != DefaultStartTimeout || w.Busy.Grace.Duration != DefaultBusyGrace {
 		t.Errorf("whisper defaults not applied: idle=%v start=%v grace=%v", w.IdleStopAfter, w.StartTimeout, w.Busy.Grace)
@@ -99,6 +99,10 @@ services:
 		{"no services", "gpu: {index: 0}\n", "at least one service"},
 		{"unknown field", svc + "    bogus: 1\n", "field bogus not found"},
 		{"bad duration", svc + "    queue_timeout: soon\n", "invalid duration"},
+		{"queue deadline under an hour", svc + "    queue_timeout: 35s\n", "queue_timeout: 0 (no deadline) or at least 1h"},
+		{"start guard under an hour", svc + "    start_timeout: 5m\n", "start_timeout: must be at least 1h"},
+		{"default queue deadline under an hour", "defaults: {queue_timeout: 2m}\n" + svc, "defaults.queue_timeout"},
+		{"start guard zero", svc + "    start_timeout: 0\n", "start_timeout: must be at least 1h"},
 		{"no driver", "services:\n  a: {listen: ':1', upstream: 'http://a:1'}\n", "driver: required"},
 		{"unknown driver", "services:\n  a: {listen: ':1', upstream: 'http://a:1', lifecycle: {driver: k8s}}\n", `driver "k8s"`},
 		{"docker without container", "services:\n  a: {listen: ':1', upstream: 'http://a:1', lifecycle: {driver: docker}}\n", "needs container"},
@@ -303,5 +307,31 @@ services:
 	p := c.Services["comfyui"].Profiles
 	if p == nil || len(p.Rules) != 1 || p.Rules[0].VRAMMiB != 10000 || len(p.Rules[0].Within) != 2 {
 		t.Fatalf("profiles = %+v", p)
+	}
+}
+
+func TestNoDeadlineByDefault(t *testing.T) {
+	svc := "services:\n  a: {listen: ':1', upstream: 'http://a:1', lifecycle: {driver: none}}\n"
+	for name, y := range map[string]string{
+		"omitted":            svc,
+		"explicit zero":      "defaults: {queue_timeout: 0}\n" + svc,
+		"service zero":       "services:\n  a: {listen: ':1', upstream: 'http://a:1', lifecycle: {driver: none}, queue_timeout: 0s}\n",
+		"hour start and cap": "defaults: {start_timeout: 1h, queue_timeout: 1h}\n" + svc,
+	} {
+		c, err := Parse([]byte(y))
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		a := c.Services["a"]
+		wantQ := time.Duration(0)
+		if name == "hour start and cap" {
+			wantQ = time.Hour
+		}
+		if a.QueueTimeout.Duration != wantQ {
+			t.Errorf("%s: queue_timeout = %v, want %v", name, a.QueueTimeout.Duration, wantQ)
+		}
+		if a.StartTimeout.Duration != DefaultStartTimeout || DefaultStartTimeout < time.Hour {
+			t.Errorf("%s: start_timeout = %v, want guard of at least 1h", name, a.StartTimeout.Duration)
+		}
 	}
 }

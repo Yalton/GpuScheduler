@@ -13,7 +13,7 @@ admin:
 state_file: /var/lib/gpusched/state.json   # learned peaks; keep it on a volume
 
 defaults:
-  queue_timeout: 120s     # how long a request may wait for VRAM before a 503
+  # queue_timeout: 0     # default: no deadline; a request waits for the GPU as long as it needs
   idle_stop_after: 30m    # stop an idle service after this long (0 = never)
 
 services:
@@ -30,7 +30,6 @@ services:
     # will then admit this service alone on the GPU the first time.
     vram_mib: 5500
     priority: interactive
-    queue_timeout: 35s                        # shorter than the client's own timeout
 
   # A service that accepts a job and returns at once. The HTTP call ends long
   # before the GPU work does, so a probe says when it is really finished.

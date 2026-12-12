@@ -556,6 +556,23 @@ func TestQueueTimeout503(t *testing.T) {
 	}
 }
 
+func TestNoQueueTimeoutWaitsForever(t *testing.T) {
+	s := newSim(t, testUnits(func(u *UnitConfig) {
+		if u.Name == "kokoro" {
+			u.QueueTimeout = 0
+		}
+	}))
+	s.run("wan")
+	k := s.req("kokoro", config.Interactive)
+	s.advance(72 * time.Hour)
+	if s.rejected[k] != nil {
+		t.Fatalf("request with no queue_timeout was rejected: %+v", s.rejected[k])
+	}
+	if n := len(s.c.queue); n != 1 {
+		t.Fatalf("queue length %d, want the request still waiting", n)
+	}
+}
+
 func TestNeverFits507(t *testing.T) {
 	// vram_mib above total − reserve_mib (24052) cannot fit even on an empty GPU.
 	units := append(testUnits(nil), UnitConfig{Name: "huge", VRAMMiB: 24100, QueueTimeout: time.Minute})

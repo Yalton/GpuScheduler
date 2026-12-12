@@ -350,14 +350,14 @@ services:
     upstream: "http://whisper:8000"
     lifecycle: { driver: docker, container: whisper-api }
     vram_mib: 5500
-    queue_timeout: 35s
+    queue_timeout: 2h
     pin: true
 `))
 	if err != nil {
 		t.Fatal(err)
 	}
 	us := UnitsFromConfig(cfg)
-	want := UnitConfig{Name: "whisper", Listen: ":8001", VRAMMiB: 5500, Pin: true, QueueTimeout: 35 * time.Second,
+	want := UnitConfig{Name: "whisper", Listen: ":8001", VRAMMiB: 5500, Pin: true, QueueTimeout: 2 * time.Hour,
 		IdleStopAfter: config.DefaultIdleStopAfter, Grace: config.DefaultBusyGrace, StartTimeout: config.DefaultStartTimeout}
 	if len(us) != 1 || us[0] != want {
 		t.Fatalf("units = %+v", us)

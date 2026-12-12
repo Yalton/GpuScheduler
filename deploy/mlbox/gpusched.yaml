@@ -20,9 +20,10 @@ admin:
 state_file: /var/lib/gpusched/state.json
 
 defaults:
-  queue_timeout: 120s
+  # No queue_timeout: a job waits for the GPU as long as it needs (owner rule
+  # 2026-12-11, no deadline on any model or GPU answer).
   idle_stop_after: 30m      # same as Sablier's session length before the switch
-  start_timeout: 180s
+  start_timeout: 3600s      # dead-process guard only: a container that never becomes ready
   busy_grace: 60s           # kept for the web UIs (comfyui, acestep-ui) and acestep
 
 # busy.grace (gpusched-26j): the synchronous APIs (whisper, kokoro, speaker,
@@ -38,7 +39,7 @@ defaults:
 # polls still count as in flight and keep a job's unit busy.
 
 services:
-  # --- interactive: SlopSuite polls about 40 s, so give up after 35 s ---
+  # --- interactive ---
 
   whisper:
     listen: ":8001"
@@ -54,7 +55,6 @@ services:
     # --reserve-vram 9 (see comfyui).
     vram_mib: 6000
     priority: interactive
-    queue_timeout: 35s
     busy: { grace: 10s }
     # Dictation (velma-dictate) uses this all day, and a cold start costs the
     # container start plus the model load. Stay loaded for 90 min instead of
@@ -71,7 +71,6 @@ services:
     ready: { path: /health }
     vram_mib: 1300            # 1258
     priority: interactive
-    queue_timeout: 35s
     busy: { grace: 10s }
     unload: [stop]
 
@@ -85,7 +84,6 @@ services:
     ready: { path: /api/model-info }
     vram_mib: 5600            # 5218 after one request (turbo model)
     priority: interactive
-    queue_timeout: 60s
     busy: { grace: 10s }
     unload: [stop]
 
@@ -101,10 +99,8 @@ services:
     upstream: "http://breeze-tts:7860"
     lifecycle: { driver: docker, container: breeze-tts }
     ready: { path: /health }   # 503 while the checkpoint loads
-    start_timeout: 300s
     vram_mib: 10000           # 9626 single / 9976 8-line batch (fast mode, slop-6c8g)
     priority: interactive
-    queue_timeout: 60s
     busy: { grace: 10s }
     unload: [stop]
 
@@ -115,7 +111,6 @@ services:
     ready: { path: /health }
     vram_mib: 2600            # 2564 after the first diarize
     priority: interactive
-    queue_timeout: 35s
     busy: { grace: 10s }
     unload: [stop]
 
@@ -128,7 +123,6 @@ services:
     ready: { path: /health }
     vram_mib: 2200            # 2042 after a whole VOD (batch 16)
     priority: interactive
-    queue_timeout: 120s
     busy: { grace: 10s }
     unload: [stop]
 
@@ -147,7 +141,6 @@ services:
     # its unload does not 507 the request it was evicted for (gpusched-3rl).
     vram_mib: 600
     priority: interactive
-    queue_timeout: 120s
     busy: { grace: 10s }      # applies to every model unit too
     # /api/tags, /api/ps, /api/version: no model is loaded by a GET.
     passthrough: [{ method: GET }, { method: HEAD }]
@@ -228,7 +221,6 @@ services:
     upstream: "http://acestep:8001"
     lifecycle: { driver: docker, container: acestep }
     ready: { path: /health }
-    start_timeout: 300s       # 30 s to /health; README warns of 1-2 min model loads
     vram_mib: 18800           # 18356
     priority: batch
     busy:
@@ -252,7 +244,6 @@ services:
     upstream: "http://acestep-ui:7860"
     lifecycle: { driver: docker, container: acestep-ui }
     ready: { path: / }
-    start_timeout: 600s
     vram_mib: 18800
     priority: batch
     busy: { grace: 60s }

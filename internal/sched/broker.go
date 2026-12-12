@@ -5,6 +5,8 @@ import (
 	"log/slog"
 	"sync"
 	"time"
+
+	"gpusched/internal/config"
 )
 
 // VRAMView is the scheduler's view of the GPU. The caller samples NVML and
@@ -390,7 +392,7 @@ func (b *Broker) runStart(unit string) {
 	ctl, cfg := b.control(unit)
 	timeout := cfg.StartTimeout
 	if timeout <= 0 {
-		timeout = 180 * time.Second
+		timeout = config.DefaultStartTimeout
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
