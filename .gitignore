@@ -9,3 +9,7 @@
 # Beads state lives on the shared server (vap-ldeh); never tracked
 .beads/
 .beads.embedded-*/
+
+# Host-only settings next to the mlbox compose file; Jenkins stack-deploy
+# refuses a dirty checkout, and host-config-backup collects it via .deploy.json.
+deploy/mlbox/.env
