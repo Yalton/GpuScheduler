@@ -182,7 +182,6 @@ services:
     listen: ":11434"
     upstream: "` + upstream + `"
     lifecycle: { driver: none }
-    queue_timeout: 10s
     busy: { grace: 0s }
     models:
       key: json:.model

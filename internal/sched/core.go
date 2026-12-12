@@ -96,6 +96,15 @@ func ModelUnit(s *config.Service, model string) UnitConfig {
 	return u
 }
 
+// queueExpiry is when a request that arrived at now stops waiting. A zero
+// timeout means no deadline: the zero time, which never expires.
+func queueExpiry(now time.Time, timeout time.Duration) time.Time {
+	if timeout <= 0 {
+		return time.Time{}
+	}
+	return now.Add(timeout)
+}
+
 func serviceUnit(s *config.Service) UnitConfig {
 	return UnitConfig{
 		Name:          s.Name,
@@ -426,7 +435,7 @@ func (c *Core) Enqueue(now time.Time, s VRAMSnapshot, req Request) (uint64, *Rej
 	c.nextID++
 	c.queue = append(c.queue, &queued{
 		id: c.nextID, unit: unit, service: req.Service, model: req.Model, prio: prio, upgrade: req.Upgrade,
-		light: req.Light && !req.Upgrade, peak: max(0, req.PeakMiB), arrived: now, expires: now.Add(u.cfg.QueueTimeout),
+		light: req.Light && !req.Upgrade, peak: max(0, req.PeakMiB), arrived: now, expires: queueExpiry(now, u.cfg.QueueTimeout),
 	})
 	return c.nextID, nil
 }
@@ -740,7 +749,7 @@ func (c *Core) Evaluate(now time.Time, s VRAMSnapshot) []Decision {
 	all := append([]*queued(nil), c.queue...)
 	kept = c.queue[:0]
 	for _, q := range c.queue {
-		if !now.Before(q.expires) {
+		if !q.expires.IsZero() && !now.Before(q.expires) {
 			u := c.units[q.unit]
 			c.out = append(c.out, Decision{Kind: DecideReject, ID: q.id, Unit: q.unit, Waited: now.Sub(q.arrived),
 				Rejection: &Rejection{Status: http.StatusServiceUnavailable, RetryAfter: c.waitEstimate(u, q, all, now),
@@ -875,6 +884,9 @@ func (c *Core) waitEstimate(u *unitState, q *queued, all []*queued, now time.Tim
 	est, ok := c.estimate(u, ahead(all, q.class(now), q.id, now), now)
 	if !ok || est <= 0 {
 		est = u.cfg.QueueTimeout
+	}
+	if est <= 0 {
+		est = time.Second
 	}
 	return min(max(est, time.Second), MaxRetryAfter)
 }
@@ -1066,7 +1078,9 @@ func (c *Core) NextWake(now time.Time) time.Time {
 		}
 	}
 	for _, q := range c.queue {
-		consider(q.expires)
+		if !q.expires.IsZero() {
+			consider(q.expires)
+		}
 		if !q.neverSince.IsZero() {
 			consider(q.neverSince.Add(NeverFitsHold))
 		}

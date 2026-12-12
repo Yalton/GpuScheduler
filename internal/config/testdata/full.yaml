@@ -4,7 +4,6 @@ gpu:
   sample_hz: 2
 
 defaults:
-  queue_timeout: 120s
   idle_stop_after: 30m
 
 services:
@@ -15,7 +14,7 @@ services:
     ready: { path: /docs }
     vram_mib: 5500
     priority: interactive
-    queue_timeout: 35s
+    queue_timeout: 2h
 
   comfyui:
     listen: ":8188"

@@ -109,7 +109,7 @@ gpu:
   sample_hz: 2              # 4 while any job runs
 
 defaults:
-  queue_timeout: 120s       # how long a request may wait for VRAM
+  # queue_timeout: 0        # default: no deadline, a request waits as long as it needs
   idle_stop_after: 30m      # stop an idle service even without pressure (0 = never)
 
 services:
@@ -120,7 +120,6 @@ services:
     ready: { path: /docs }              # poll until 200 after start
     vram_mib: 5500                      # optional: floor and initial guess; learned value wins if higher
     priority: interactive               # interactive | batch
-    queue_timeout: 35s                  # SlopSuite polls about 40 s
 
   comfyui:
     listen: ":8188"
@@ -346,16 +345,19 @@ If X does not fit:
   condition, a backfilled job could be busy at the moment the head's blocker
   finishes, and the head would wait again.
 - Fairness: a batch request older than 10 minutes moves up to interactive.
-- A waiting request holds its client connection open. If it waits longer
-  than `queue_timeout`, gpusched answers `503` with `Retry-After` set to its
-  wait estimate, and does nothing to the service.
+- A waiting request holds its client connection open and waits as long as it
+  needs: `queue_timeout` defaults to `0`, which means no deadline (nothing
+  that calls a model or the GPU may put a deadline on the answer). Only if a
+  `queue_timeout` of at least 1 h is set does a request that waits longer get
+  a `503` with `Retry-After` set to its wait estimate, and gpusched does
+  nothing to the service.
 - Wait estimate (gpusched-5lk): per unit, gpusched keeps the mean of its last
   8 job durations (admit to release; passthrough and upgraded connections are
   not jobs). The estimate for a request is the longest remaining time among
   the jobs running on other unpinned units (mean minus elapsed, at least 1 s),
   plus the mean job time of each request ahead of it in its class. It is
   capped at 10 minutes. With no job history for a unit it needs, or nothing
-  to wait for, `Retry-After` falls back to the unit's `queue_timeout`.
+  to wait for, `Retry-After` falls back to the unit's `queue_timeout` (1 s if none is set).
   `/status` shows the estimate for a new interactive request as
   `wait_estimate_ns` per service (absent when 0 or unknown).
 - Requests to a service that is already loaded and fits are proxied
@@ -409,8 +411,8 @@ process goes away it is stopped, and if it holds more (loaded outside
 gpusched) it is loaded again.
 
 **Starting a service.** The service is first admitted, with the reservation
-`peak(X)`. Then gpusched starts it and polls `ready` (timeout:
-`start_timeout`, default 180 s). The original request is forwarded once it is
+`peak(X)`. Then gpusched starts it and polls `ready` (a dead-process
+guard, not an answer deadline: `start_timeout`, default 1 h, at least 1 h). The original request is forwarded once it is
 ready. A start failure answers `502` and releases the reservation.
 
 ## 6. Footprint learning

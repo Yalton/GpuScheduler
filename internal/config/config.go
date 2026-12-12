@@ -19,14 +19,22 @@ import (
 
 // Default values applied by Load when the config leaves a field out.
 const (
-	DefaultReserveMiB    = 512
-	DefaultSampleHz      = 2
-	DefaultAdminListen   = "127.0.0.1:9400"
-	DefaultStateFile     = "/var/lib/gpusched/state.json"
-	DefaultQueueTimeout  = 120 * time.Second
+	DefaultReserveMiB  = 512
+	DefaultSampleHz    = 2
+	DefaultAdminListen = "127.0.0.1:9400"
+	DefaultStateFile   = "/var/lib/gpusched/state.json"
+	// DefaultQueueTimeout is 0: a request waits for the GPU as long as it
+	// needs, with no deadline.
+	DefaultQueueTimeout  = 0
 	DefaultIdleStopAfter = 30 * time.Minute
-	DefaultStartTimeout  = 180 * time.Second
-	DefaultBusyGrace     = 60 * time.Second
+	// DefaultStartTimeout is a dead-process guard, not a deadline on any answer:
+	// a service that never becomes ready is given up on after this long.
+	DefaultStartTimeout = time.Hour
+	// MinGuardTimeout is the shortest start_timeout, and the shortest non-zero
+	// queue_timeout, accepted: nothing that calls a model may have a deadline
+	// on its answer, only a dead-connection or dead-process guard.
+	MinGuardTimeout  = time.Hour
+	DefaultBusyGrace = 60 * time.Second
 	// DefaultProbeTimeout bounds one busy.probe request.
 	DefaultProbeTimeout = 5 * time.Second
 )
@@ -352,6 +360,16 @@ func (c *Config) validate() error {
 	var errs []error
 	fail := func(format string, a ...any) { errs = append(errs, fmt.Errorf(format, a...)) }
 
+	checkGuard := func(at string, qt, st *Duration) {
+		if qt != nil && qt.Duration != 0 && qt.Duration < MinGuardTimeout {
+			fail("%s.queue_timeout: 0 (no deadline) or at least %s", at, MinGuardTimeout)
+		}
+		if st != nil && st.Duration < MinGuardTimeout {
+			fail("%s.start_timeout: must be at least %s (a dead-process guard)", at, MinGuardTimeout)
+		}
+	}
+	defaults := c.Defaults
+	checkGuard("defaults", defaults.QueueTimeout, defaults.StartTimeout)
 	if c.GPU.ReserveMiB < 0 {
 		fail("gpu.reserve_mib: must not be negative")
 	}
@@ -368,6 +386,9 @@ func (c *Config) validate() error {
 		if s == nil {
 			fail("%s: empty service", at)
 			continue
+		}
+		if s.QueueTimeout != defaults.QueueTimeout || s.StartTimeout != defaults.StartTimeout {
+			checkGuard(at, s.QueueTimeout, s.StartTimeout)
 		}
 		if s.Listen == "" {
 			fail("%s.listen: required", at)

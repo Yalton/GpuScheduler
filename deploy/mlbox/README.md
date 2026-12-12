@@ -78,8 +78,8 @@ Services start on the first request and stop after 30 min idle (Whisper:
 90 min, because dictation uses it all day), or sooner when another request
 needs the VRAM. Whisper's own idle timer is off (`ASR_IDLE_TIMEOUT=0` in
 `~/Documents/Docker/Whisper_API/.env`), so gpusched's is the only one. A request that waits gets an
-`X-GPU-Wait-Ms` response header. Whisper, Kokoro and speaker give up with
-`503` after 35 s in the queue. Whisper, Kokoro, speaker and Ollama stay busy
+`X-GPU-Wait-Ms` response header. A request waits in the queue as long as it needs
+(no `queue_timeout`, so no 503 for waiting). Whisper, Kokoro, speaker and Ollama stay busy
 for 10 s after their last request (`busy.grace`), the web UIs (A1111,
 ComfyUI) and ACE-Step for 60 s; an interactive request does not wait for
 another service's grace (gpusched-26j). GET and HEAD requests to a running

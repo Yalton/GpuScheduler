@@ -92,7 +92,7 @@ func newComfyEnv(t *testing.T, idleStop string) *comfyEnv {
 gpu: { reserve_mib: 512, sample_hz: 50 }
 admin: { listen: "127.0.0.1:1" }
 state_file: %q
-defaults: { queue_timeout: 10s, idle_stop_after: %s, busy_grace: 0 }
+defaults: { idle_stop_after: %s, busy_grace: 0 }
 services:
   c:
     listen: "127.0.0.1:2"

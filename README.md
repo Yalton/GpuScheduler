@@ -66,9 +66,9 @@ One YAML file, default `/etc/gpusched.yaml`. Unknown keys are errors. Durations 
 | `gpu.sample_hz` | `2` | NVML sampling rate; faster while a job runs |
 | `admin.listen` | `127.0.0.1:9400` | Address of the admin listener |
 | `state_file` | `/var/lib/gpusched/state.json` | Learned peaks and LRU history |
-| `defaults.queue_timeout` | `120s` | How long a request may wait for VRAM before a 503 |
+| `defaults.queue_timeout` | `0` (none) | How long a request may wait for VRAM before a 503. `0` or left out: no deadline, it waits as long as it needs. A non-zero value must be at least `1h` |
 | `defaults.idle_stop_after` | `30m` | Stop an idle service after this long even without pressure; `0` = never |
-| `defaults.start_timeout` | `180s` | How long a started service has to become ready |
+| `defaults.start_timeout` | `1h` | Dead-process guard: how long a started service has to become ready before gpusched gives up on the start (502). At least `1h` |
 | `defaults.busy_grace` | `60s` | A service counts as busy this long after its last request |
 | `services` | required | Map of service name to service; at least one |
 
@@ -83,9 +83,9 @@ One YAML file, default `/etc/gpusched.yaml`. Unknown keys are errors. Durations 
 | `vram_mib` | 0 (unknown) | Floor and initial guess for the peak. A higher learned peak wins |
 | `priority` | `interactive` | `interactive` or `batch`. Interactive requests are served first |
 | `pin` | `false` | Never evict this service |
-| `queue_timeout` | `defaults.queue_timeout` | Per-service queue wait |
+| `queue_timeout` | `defaults.queue_timeout` | Per-service queue wait; `0` = no deadline |
 | `idle_stop_after` | `defaults.idle_stop_after` | Per-service idle stop |
-| `start_timeout` | `defaults.start_timeout` | Per-service start wait |
+| `start_timeout` | `defaults.start_timeout` | Per-service dead-process guard; at least `1h` |
 | `busy.probe` | none | Probe for jobs that outlive the HTTP call: `path`, `expr`, `interval` (default `1s`) and `timeout` (default `5s`, per request); see below |
 | `busy.grace` | `defaults.busy_grace` | Per-service grace after the last request. Protects against batch requests and idle stop only; an interactive request may end it |
 | `passthrough` | `[{method: GET}, {method: HEAD}]` with a `busy.probe`, else none | Requests that start no GPU work (status polls, page loads): a list of `{method, path}` matchers, path is a prefix, both must match when both are set. A match to a running service is proxied at once with no reservation and does not make it busy. `[]` turns it off |
@@ -193,7 +193,7 @@ Metrics: `gpusched_admissions_total`, `gpusched_passthrough_total` (light reques
 
 ## How admission and eviction work
 
-A request is admitted when the service's expected peak minus what it already holds fits in the headroom: total VRAM, minus `reserve_mib`, minus VRAM held by processes gpusched does not manage ("foreign"), minus what every other service has reserved. A busy service reserves its peak; an idle one reserves what it holds. Requests that match `passthrough` go straight to a running service. If the request does not fit, gpusched unloads idle services (not busy, not in grace, not pinned) in least-recently-used order until it does, waiting for NVML to confirm each release. For an interactive request, grace does not protect a service that has nothing in flight: its grace is ended (it then reserves only what it holds) and, if that is not enough, it may be unloaded too. If even that is not enough, the request waits in a queue, interactive before batch and first in first out within a class, with a limited backfill rule. After `queue_timeout` it gets a 503. A request that could never fit gets a 507 at once. Sections 5 and 6 of [docs/design.md](docs/design.md) have the details, including footprint learning.
+A request is admitted when the service's expected peak minus what it already holds fits in the headroom: total VRAM, minus `reserve_mib`, minus VRAM held by processes gpusched does not manage ("foreign"), minus what every other service has reserved. A busy service reserves its peak; an idle one reserves what it holds. Requests that match `passthrough` go straight to a running service. If the request does not fit, gpusched unloads idle services (not busy, not in grace, not pinned) in least-recently-used order until it does, waiting for NVML to confirm each release. For an interactive request, grace does not protect a service that has nothing in flight: its grace is ended (it then reserves only what it holds) and, if that is not enough, it may be unloaded too. If even that is not enough, the request waits in a queue, interactive before batch and first in first out within a class, with a limited backfill rule. With no `queue_timeout` (the default) it waits as long as it needs; with one set, it gets a 503 after that long. A request that could never fit gets a 507 at once. Sections 5 and 6 of [docs/design.md](docs/design.md) have the details, including footprint learning.
 
 ## Known limitations
 
