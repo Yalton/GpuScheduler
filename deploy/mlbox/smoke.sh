@@ -76,7 +76,7 @@ ollama() {
   local c; c=$(curl -s -m 30 -o "$T/b" -D "$T/h" -w '%{http_code}' "http://$H:$P_OLLAMA/api/tags")
   report ollama-tags "$c" "$(hdr "$T/h")" "models=$(python3 -c 'import json,sys; print([m["name"] for m in json.load(open(sys.argv[1]))["models"]])' "$T/b" 2>/dev/null)"
   c=$(curl -s -m 200 -o "$T/b" -D "$T/h" -w '%{http_code}' \
-    -d '{"model":"qwen3:14b","prompt":"Reply with the single word: ready","stream":false,"think":false,"options":{"num_predict":10}}' \
+    -d '{"model":"qwen3.5:2b-q4_K_M","prompt":"Reply with the single word: ready","stream":false,"think":false,"options":{"num_predict":10}}' \
     "http://$H:$P_OLLAMA/api/generate")
   report ollama-gen "$c" "$(hdr "$T/h")" "response=$(python3 -c 'import json,sys; print(repr(json.load(open(sys.argv[1]))["response"][:40]))' "$T/b" 2>/dev/null)"
 }
