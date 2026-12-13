@@ -64,6 +64,25 @@ services:
     idle_stop_after: 90m
     unload: [stop]
 
+  parakeet:
+    # Parakeet-TDT-0.6B-v3 ASR beside Whisper (homelab-d2c4.1), same
+    # OpenAI-compatible API (Whisper_API image with ASR_ONLY_BACKEND=parakeet;
+    # the parakeet stack in homelab-stacks). Long files are cut into
+    # 600 s chunks server-side; measured peak 6954 MiB for a 747 s file with
+    # word timestamps (2026-12-13).
+    listen: ":8003"
+    upstream: "http://parakeet-api:8000"
+    lifecycle: { driver: docker, container: parakeet-api }
+    ready: { path: /docs }
+    vram_mib: 7000
+    priority: interactive
+    busy: { grace: 10s }
+    # Clients move over from Whisper one at a time (owner decision
+    # 2026-12-13), dictation included, so keep it loaded like whisper. The
+    # container's own idle timer is off (ASR_IDLE_TIMEOUT=0).
+    idle_stop_after: 90m
+    unload: [stop]
+
   kokoro:
     listen: ":8880"
     upstream: "http://kokoro-tts:8880"
