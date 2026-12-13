@@ -7,6 +7,7 @@ GPU services and Ollama. It replaced Traefik + Sablier on 2026-10-12
 | Port | Service | Container (on `sablier-net`) |
 |---|---|---|
 | 8001 | Whisper | `whisper-api:8000` |
+| 8003 | Parakeet ASR (OpenAI-compatible, own token) | `parakeet-api:8000` |
 | 8880 | Kokoro TTS | `kokoro-tts:8880` |
 | 8060 | speaker-inference | `speaker-inference:8060` |
 | 8188 | ComfyUI / Wan2.2 | `wan22-comfyui:8188` |
@@ -102,7 +103,9 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now gpusched-lan-firewall.service
 # on mlbox
 cd ~/Documents/Docker/gpusched
-echo GPUSCHED_IMAGE=gpusched:<tag> > .env   # or edit the default in compose.yaml
+# .env holds GPUSCHED_IMAGE and GPUSCHED_LAN_IP (the host address the service
+# ports are published on; compose refuses to start without it)
+printf 'GPUSCHED_IMAGE=gpusched:<tag>\nGPUSCHED_LAN_IP=<lan-ip>\n' > .env
 docker run --rm -v $PWD/gpusched.yaml:/etc/gpusched.yaml:ro gpusched:<tag> -check
 docker compose up -d
 ```
@@ -122,7 +125,7 @@ is independent: keep it or drop it.
 cd ~/Documents/Docker/gpusched
 cp gpusched.yaml.bak-20261127-pre-profiles gpusched.yaml
 cp compose.yaml.bak-20261127-pre-profiles compose.yaml
-echo GPUSCHED_IMAGE=gpusched:3b17187 > .env
+sed -i 's/^GPUSCHED_IMAGE=.*/GPUSCHED_IMAGE=gpusched:3b17187/' .env
 docker compose up -d
 # optional: ComfyUI without --reserve-vram (recreate only while it is idle)
 cd ~/Documents/Docker/Wan2.2-TI2V-5B

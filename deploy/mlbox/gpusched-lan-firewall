@@ -4,7 +4,7 @@ set -eu
 # Docker publishes ports through NAT before UFW's INPUT rules. Filter the
 # original destination in DOCKER-USER so routed traffic cannot bypass the
 # LAN-only published bindings.
-PORTS=7870,7871,8001,8002,8004,8060,8188,8880,11434
+PORTS=7870,7871,8001,8002,8003,8004,8060,8188,8880,11434
 
 # At boot, install the policy before Docker starts publishing ports. Docker
 # later attaches its FORWARD jump to this chain without removing user rules.
