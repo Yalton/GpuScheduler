@@ -73,7 +73,7 @@ func TestForwardsAndReleases(t *testing.T) {
 	}), fs)
 
 	req, _ := http.NewRequest("POST", p.URL+"/v1/audio?x=1", strings.NewReader("body"))
-	req.Host = "whisper.lan"
+	req.Host = "whisper.example"
 	req.Header.Set(HeaderPriority, "Batch")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -88,8 +88,8 @@ func TestForwardsAndReleases(t *testing.T) {
 	if got := resp.Header.Get(HeaderWaitMs); got != "1500" {
 		t.Errorf("%s = %q, want 1500", HeaderWaitMs, got)
 	}
-	if gotHost != "whisper.lan" {
-		t.Errorf("upstream Host = %q, want the client's whisper.lan", gotHost)
+	if gotHost != "whisper.example" {
+		t.Errorf("upstream Host = %q, want the client's whisper.example", gotHost)
 	}
 	if gotPrio != "" {
 		t.Errorf("%s reached the upstream", HeaderPriority)

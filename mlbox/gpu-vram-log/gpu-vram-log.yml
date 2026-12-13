@@ -5,10 +5,11 @@
 # rows to /var/log/gpu-vram/YYYY-MM-DD.csv every 30 s. Read-only on the GPU.
 #
 # USAGE (from ansibleBox, with this directory copied next to the playbook)
-#   ansible-playbook -i inventory.ini gpu-vram-log.yml
-#   ansible-playbook -i inventory.ini gpu-vram-log.yml -e state=absent   # remove
+#   ansible-playbook -i inventory.ini gpu-vram-log.yml -e vram_log_hosts=GPU_HOST
+#   ansible-playbook -i inventory.ini gpu-vram-log.yml -e vram_log_hosts=GPU_HOST -e state=absent   # remove
+# GPU_HOST is the inventory name or group of the GPU host.
 - name: GPU VRAM logger
-  hosts: mlbox.lan
+  hosts: "{{ vram_log_hosts }}"
   become: true
   gather_facts: false
 
