@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Roll mlbox back from gpusched to Traefik + Sablier and Ollama on :11434.
-# Run on mlbox as yalt (docker group; no root needed):
+# Run on the GPU host as the account that owns the stack files (docker group; no root needed):
 #
 #   bash ~/Documents/Docker/gpusched/rollback.sh [BACKUP_DIR] [--ollama-only]
 #

@@ -40,8 +40,8 @@ services:
       max_body_bytes: 8MiB    # larger requests are long jobs: always local
       targets:                # tried in order; the first eligible one wins
         - name: mediabox
-          url: "http://192.168.50.149:8880"    # the remote gpusched's listener for this service
-          admin: "http://192.168.50.149:9400"  # the remote gpusched's admin (for /status)
+          url: "http://192.0.2.20:8880"    # the remote gpusched's listener for this service
+          admin: "http://192.0.2.20:9400"  # the remote gpusched's admin (for /status)
           service: kokoro                      # its name there (default: same name)
           cold_start: 25s                      # expected start time there if it is stopped
 
@@ -51,7 +51,7 @@ services:
       after: 10s
       models: ["mxbai-embed-large:latest"]     # required for a models service: only these spill
       targets:
-        - { name: mediabox, url: "http://192.168.50.149:11434", admin: "http://192.168.50.149:9400" }
+        - { name: mediabox, url: "http://192.0.2.20:11434", admin: "http://192.0.2.20:9400" }
 ```
 
 Rules checked by the config loader:
@@ -235,7 +235,7 @@ October, which costs the 4090 nothing but makes every TTS call a little slower.
 
 ## 10. What mediabox looks like today (2026-10-12)
 
-Checked read-only over ssh as yalt (direct ssh worked):
+Checked read-only over ssh (direct ssh worked):
 
 - mediabox is a KVM virtual machine (Debian 12, kernel 6.1, 16 vCPU, 23 GB
   RAM). **The RTX 2070 is not passed through at the moment.** `lspci` shows

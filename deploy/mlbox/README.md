@@ -1,6 +1,7 @@
 # gpusched on mlbox
 
-mlbox (192.168.50.210, RTX 4090, 24564 MiB) runs gpusched in front of its six
+mlbox (an RTX 4090 host, 24564 MiB; its LAN address is `GPUSCHED_LAN_IP` in
+`.env`, for example `192.0.2.10`) runs gpusched in front of its six
 GPU services and Ollama. It replaced Traefik + Sablier on 2026-10-12
 (bead gpusched-72u.9). Design: `docs/design.md` sections 4, 7 and 9.
 
@@ -17,15 +18,16 @@ GPU services and Ollama. It replaced Traefik + Sablier on 2026-10-12
 | 11434 | Ollama | `ollama-ollama-1:11434` |
 | 127.0.0.1:9400 | gpusched admin (`/status`, `/metrics`) | |
 
-The service ports are published on `192.168.50.210` and `127.0.0.1` only.
+The service ports are published on `GPUSCHED_LAN_IP` and `127.0.0.1` only.
 The loopback publication keeps local callers such as the Ancilla gateway
 working. `gpusched-lan-firewall.service` installs a `DOCKER-USER` rule that
-rejects traffic to those published ports from outside `192.168.50.0/24`.
+rejects traffic to those published ports from outside the LAN
+(`GPUSCHED_LAN_CIDR`, for example `192.0.2.0/24`).
 This also covers routed traffic that reaches mlbox's LAN address through NAT;
 UFW's `INPUT` rules alone do not cover Docker's forwarded traffic. No
 gpusched port is published on IPv6. A Docker service drop-in requires the
 firewall unit to succeed before Docker starts publishing ports.
-UFW allows `11434/tcp` only from `192.168.50.0/24`; its former IPv4 and
+UFW allows `11434/tcp` only from the LAN; its former IPv4 and
 IPv6 `Anywhere` allowances were removed. Keep that UFW rule scoped to the
 LAN when updating the host firewall.
 
@@ -62,10 +64,22 @@ record in `.../preflight/`):
 The GPU service compose files were not changed. Their `sablier.*` labels are
 harmless while Sablier is stopped.
 
+## Deploying and smoke test
+
+Jenkins stack-deploy runs `scripts/deploy.sh` from this repository's checkout
+on the host (`.deploy.json` names the target). It builds the image, runs
+`docker compose up -d` with `deploy/mlbox/compose.yaml`, then runs
+`smoke.sh`; a non-zero exit from `smoke.sh` fails the deploy. Host-only
+settings live in the ignored `deploy/mlbox/.env`; `env.example` lists them.
+The smoke test reads its secrets and the ComfyUI workflow from the files that
+`SMOKE_WHISPER_ENV`, `SMOKE_SPEAKER_ENV` and `SMOKE_COMFY_WORKFLOW` name, and
+prints `skipped` for a check whose variable is unset. The deploy user must be
+able to read those files; copies can go in the ignored `deploy/mlbox/local/`.
+
 ## Operating
 
 ```bash
-ssh yalt@192.168.50.210
+ssh USER@GPU_HOST
 curl -s 127.0.0.1:9400/status | python3 -m json.tool    # units, VRAM, queue
 curl -s 127.0.0.1:9400/metrics | grep ^gpusched_
 docker logs -f gpusched                                 # JSON decisions
@@ -92,13 +106,15 @@ reservation (`passthrough`, gpusched-ckd), so status polls never queue.
 ```bash
 # on the workstation, in this repo
 docker build -t gpusched:<tag> .
-docker save gpusched:<tag> | gzip -1 | ssh yalt@192.168.50.210 'gunzip | docker load'
-scp deploy/mlbox/{gpusched.yaml,compose.yaml,rollback.sh,smoke.sh,gpusched-lan-firewall,gpusched-lan-firewall.service,docker-gpusched-firewall.conf} yalt@192.168.50.210:Documents/Docker/gpusched/
-# on mlbox as ansible_admin (with passwordless sudo):
-sudo install -m 0755 /home/yalt/Documents/Docker/gpusched/gpusched-lan-firewall /usr/local/sbin/
-sudo install -m 0644 /home/yalt/Documents/Docker/gpusched/gpusched-lan-firewall.service /etc/systemd/system/
+docker save gpusched:<tag> | gzip -1 | ssh USER@GPU_HOST 'gunzip | docker load'
+scp deploy/mlbox/{gpusched.yaml,compose.yaml,rollback.sh,smoke.sh,gpusched-lan-firewall,gpusched-lan-firewall.service,docker-gpusched-firewall.conf} USER@GPU_HOST:Documents/Docker/gpusched/
+# on mlbox as an admin account with sudo:
+sudo install -m 0755 /home/USER/Documents/Docker/gpusched/gpusched-lan-firewall /usr/local/sbin/
+sudo install -m 0644 /home/USER/Documents/Docker/gpusched/gpusched-lan-firewall.service /etc/systemd/system/
 sudo install -d -m 0755 /etc/systemd/system/docker.service.d
-sudo install -m 0644 /home/yalt/Documents/Docker/gpusched/docker-gpusched-firewall.conf /etc/systemd/system/docker.service.d/10-gpusched-lan-firewall.conf
+sudo install -m 0644 /home/USER/Documents/Docker/gpusched/docker-gpusched-firewall.conf /etc/systemd/system/docker.service.d/10-gpusched-lan-firewall.conf
+# the firewall reads the LAN address and range from here (see the script)
+printf 'GPUSCHED_LAN_IP=<lan-ip>\nGPUSCHED_LAN_CIDR=<lan-cidr>\n' | sudo tee /etc/default/gpusched-lan-firewall >/dev/null
 sudo systemctl daemon-reload
 sudo systemctl enable --now gpusched-lan-firewall.service
 # on mlbox
@@ -151,7 +167,7 @@ cp .env.bak-20261127-reservevram .env && docker compose up -d --no-start
    cd ~/Documents/Docker/Ollama && docker compose up -d     # recreates on 127.0.0.1:11437 + sablier-net
    cd ~/Documents/Docker/gpusched && docker compose up -d
    ```
-4. Verify: `smoke.sh` against `192.168.50.210`, Ollama through `:11434` and
+4. Verify: `smoke.sh` against the LAN address, Ollama through `:11434` and
    through Ancilla `:11436`, Open WebUI's path, an eviction (Whisper idle,
    then the ComfyUI smoke workflow), `/status`, `/metrics`, and the Ancilla
    journal.
@@ -159,7 +175,7 @@ cp .env.bak-20261127-reservevram .env && docker compose up -d --no-start
 ## Rollback
 
 ```bash
-ssh yalt@192.168.50.210 bash ~/Documents/Docker/gpusched/rollback.sh
+ssh USER@GPU_HOST bash ~/Documents/Docker/gpusched/rollback.sh
 ```
 
 It uses the newest `~/gpusched-backup-*/` that has a `files/` directory (or the
