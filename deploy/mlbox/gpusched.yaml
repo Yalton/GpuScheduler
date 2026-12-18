@@ -264,11 +264,12 @@ services:
     upstream: "http://trellis-api:8000"
     lifecycle: { driver: docker, container: trellis-api }
     ready: { path: /healthz }
-    # Measured 2026-12-18 (nvidia-smi, 0.5 s samples, minus other processes):
-    # resolution 512 about 3.9 GB, 1024 about 12.6 GB, 1536 about 21.8 GB.
-    # Requests are multipart, so profiles cannot key on resolution; reserve
-    # the 1536 worst case plus a small margin.
-    vram_mib: 22500
+    # Measured 2026-12-18 (nvidia-smi, 0.25-0.5 s samples, minus other
+    # processes): resolution 512 about 3.9 GB, 1024 12.6-14.2 GB depending on
+    # the image. 1536 ran out of memory on this card, so trellis-api's mlbox
+    # override accepts 512 and 1024 only. Requests are multipart, so profiles
+    # cannot key on resolution; reserve the 1024 worst case plus margin.
+    vram_mib: 16000
     priority: batch
     busy: { grace: 60s }
     idle_stop_after: 15m
