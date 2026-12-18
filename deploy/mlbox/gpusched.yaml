@@ -253,6 +253,35 @@ services:
     # passthrough: default GET and HEAD. Submit and /query_result are POSTs.
     unload: [stop]
 
+  # TRELLIS.2 image-to-3D (agents/trellis-api, Jenkins-deployed to
+  # ~/Documents/Docker/trellis-api; Macerator's image_to_3d provider). One
+  # synchronous POST /v1/image-to-3d per job (multipart image, returns a GLB;
+  # minutes per job), so the request in flight is the busy signal. The
+  # container loads the model on its first job and has no idle timer of its
+  # own (TRELLIS_IDLE_UNLOAD_SECONDS=0); idle stop here is the only one.
+  trellis:
+    listen: ":8005"
+    upstream: "http://trellis-api:8000"
+    lifecycle: { driver: docker, container: trellis-api }
+    ready: { path: /healthz }
+    vram_mib: 23000         # first-run ceiling; set to the measured peak once known
+    priority: batch
+    busy: { grace: 60s }
+    idle_stop_after: 15m
+    # /healthz, /v1/info and /v1/unload hold no model: with idle_mib, only a
+    # job reserves the full peak, so a health check on a stopped unit starts
+    # the container without clearing the GPU. profiles needs a key and a rule;
+    # the multipart body is not JSON, so every job gets the unit's own peak and
+    # the placeholder rule never matches.
+    profiles:
+      jobs: [{ method: POST, path: /v1/image-to-3d }]
+      idle_mib: 600
+      key: 'json:.never_set'
+      rules:
+        - { name: unused, vram_mib: 1, within: [never-a-model-file] }
+    passthrough: [{ method: GET }]
+    unload: [stop]
+
   # Gradio UI for ACE-Step (../ace-step, service acestep-ui), for use by hand.
   # Same model as acestep, so the same peak; the two evict each other.
   # No busy.probe, so no GET passthrough either: the Gradio page's SSE stream

@@ -44,6 +44,8 @@ services:
       - "127.0.0.1:8004:8004"
       - "${GPUSCHED_LAN_IP:?GPUSCHED_LAN_IP unset in .env}:7871:7871"     # breeze (Breeze TTS 2)
       - "127.0.0.1:7871:7871"
+      - "${GPUSCHED_LAN_IP:?GPUSCHED_LAN_IP unset in .env}:8005:8005"     # trellis (TRELLIS.2 image-to-3D)
+      - "127.0.0.1:8005:8005"
       - "${GPUSCHED_LAN_IP:?GPUSCHED_LAN_IP unset in .env}:11434:11434"   # ollama
       - "127.0.0.1:11434:11434"         # Ancilla GPU gateway
       - "127.0.0.1:9400:9400"   # admin: /status, /metrics, start/unload
