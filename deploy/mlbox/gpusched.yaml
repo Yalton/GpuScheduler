@@ -264,7 +264,11 @@ services:
     upstream: "http://trellis-api:8000"
     lifecycle: { driver: docker, container: trellis-api }
     ready: { path: /healthz }
-    vram_mib: 23000         # first-run ceiling; set to the measured peak once known
+    # Measured 2026-12-18 (nvidia-smi, 0.5 s samples, minus other processes):
+    # resolution 512 about 3.9 GB, 1024 about 12.6 GB, 1536 about 21.8 GB.
+    # Requests are multipart, so profiles cannot key on resolution; reserve
+    # the 1536 worst case plus a small margin.
+    vram_mib: 22500
     priority: batch
     busy: { grace: 60s }
     idle_stop_after: 15m
