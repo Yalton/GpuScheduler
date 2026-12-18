@@ -4,7 +4,7 @@ set -eu
 # Docker publishes ports through NAT before UFW's INPUT rules. Filter the
 # original destination in DOCKER-USER so routed traffic cannot bypass the
 # LAN-only published bindings.
-PORTS=${GPUSCHED_PORTS:-7870,7871,8001,8002,8003,8004,8060,8188,8880,11434}
+PORTS=${GPUSCHED_PORTS:-7870,7871,8001,8002,8003,8004,8005,8060,8061,8188,8880,11434}
 
 # The host's LAN address (the one compose publishes the ports on) and the LAN
 # allowed to reach them. gpusched-lan-firewall.service reads both from

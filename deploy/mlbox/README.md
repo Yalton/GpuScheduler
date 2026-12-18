@@ -15,6 +15,7 @@ GPU services and Ollama. It replaced Traefik + Sablier on 2026-10-12
 | 8002 | ACE-Step | `acestep:8001` |
 | 7870 | ACE-Step Gradio UI | `acestep-ui:7860` |
 | 8004 | Chatterbox TTS (voice cloning) | `chatterbox-tts:8004` |
+| 8005 | TRELLIS.2 image-to-3D (`agents/trellis-api`) | `trellis-api:8000` |
 | 11434 | Ollama | `ollama-ollama-1:11434` |
 | 127.0.0.1:9400 | gpusched admin (`/status`, `/metrics`) | |
 
