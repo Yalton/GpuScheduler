@@ -92,6 +92,29 @@ func TestKeepLoadedStaysBesideSmallJobs(t *testing.T) {
 	s.mustUnloads()
 }
 
+// Room for what the unit holds idle is not enough: loading takes more.
+func TestReloadNeedsRoomToLoad(t *testing.T) {
+	const loadMiB = 5600
+	s := newSim(t, testUnits(func(u *UnitConfig) {
+		keepWhisper(u)
+		if u.Keep != nil {
+			u.Keep.VRAMMiB = loadMiB
+		}
+	}))
+	s.load("a1111")
+	s.c.lastEndForTest("a1111") // it reserves only what it holds
+	s.used["a1111"] += s.c.headroom(s.now, s.snap()) - (loadMiB - 1)
+	s.starts = nil // a1111's own
+	s.eval()
+	s.advance(5 * time.Minute)
+	s.mustStarts()
+	s.used["a1111"]--
+	s.eval()
+	s.advance(30 * time.Second)
+	s.mustStarts("whisper")
+	s.mustUnloads()
+}
+
 func TestKeepLoadedNoReloadBetweenJobs(t *testing.T) {
 	s := keepLoaded(t)
 	id := s.run("wan")

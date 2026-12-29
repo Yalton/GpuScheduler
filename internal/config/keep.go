@@ -20,8 +20,9 @@ type KeepLoaded struct {
 	// Settle is how long there must have been room, with nothing queued,
 	// before the service is loaded again.
 	Settle *Duration `yaml:"settle"`
-	// VRAMMiB is what loading reserves: what the service holds when it is
-	// loaded and idle. 0: the service's peak.
+	// VRAMMiB is what loading reserves: the most the service holds while it
+	// loads and warms, not the smaller amount it holds idle afterwards. 0:
+	// the service's peak.
 	VRAMMiB int `yaml:"vram_mib"`
 	// Warm makes a service that loads its model on the first request load it
 	// now. nil: starting the service is enough.
