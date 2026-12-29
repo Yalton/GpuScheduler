@@ -54,6 +54,9 @@ func (c *control) WaitReady(ctx context.Context) error {
 	return nil
 }
 
+// Warm implements sched.Warmer with the service's keep_loaded.warm action.
+func (c *control) Warm(ctx context.Context) error { return lifecycle.Warm(ctx, c.svc, c.drv) }
+
 // Unload runs the service's unload actions; each one is confirmed by the VRAM
 // view (view.waitReleased), so when it returns nil the scheduler already sees
 // the memory gone. For a parked unit it runs only the actions left after the

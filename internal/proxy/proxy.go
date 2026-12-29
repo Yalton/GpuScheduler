@@ -106,7 +106,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !req.Upgrade {
 		req.Light = h.light(r)
 	}
-	if h.models != nil && !req.Upgrade {
+	// A light request is for the server itself, even if its body names a model
+	// (Ollama's POST /api/show): it loads nothing, so it must not book the
+	// model's VRAM and evict other services for it (gpusched-4sk).
+	if h.models != nil && !req.Upgrade && !req.Light {
 		if l, ok := h.models.(ModelLookup); ok {
 			var unknown bool
 			req.Model, unknown = l.Lookup(r)

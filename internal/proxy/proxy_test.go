@@ -355,3 +355,42 @@ func TestProfileSetsPeakAndBodyRestored(t *testing.T) {
 		t.Errorf("GET admission %+v", reqs[len(reqs)-1])
 	}
 }
+
+// A passthrough match on a models service is a light request for the server,
+// not for the model its body names (gpusched-4sk).
+func TestPassthroughSkipsModelLookup(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(w, r.Body)
+	}))
+	t.Cleanup(up.Close)
+	u, _ := url.Parse(up.URL)
+	fs := &fakeSched{}
+	svc := &config.Service{Name: "ollama", Priority: config.Interactive, UpstreamURL: u,
+		Passthrough: []config.Matcher{{Method: "GET"}, {Method: "POST", Path: "/api/show"}},
+		Models:      &config.Models{Key: "json:.model"}}
+	ex, err := models.NewExtractor(svc.Models.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := httptest.NewServer(New(svc, fs, slog.New(slog.NewTextHandler(io.Discard, nil)), WithModels(ex)))
+	t.Cleanup(p.Close)
+	const body = `{"model":"big:30b"}`
+	for _, c := range []struct {
+		path, model string
+		light       bool
+	}{{"/api/show", "", true}, {"/api/generate", "big:30b", false}} {
+		resp, err := http.Post(p.URL+c.path, "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if string(got) != body {
+			t.Errorf("%s: upstream got %q", c.path, got)
+		}
+		reqs, _ := fs.snapshot()
+		if last := reqs[len(reqs)-1]; last.Model != c.model || last.Light != c.light {
+			t.Errorf("%s: admission %+v, want model %q light %v", c.path, last, c.model, c.light)
+		}
+	}
+}

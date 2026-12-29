@@ -197,7 +197,10 @@ A matcher with both fields needs both to match; the path is a plain prefix.
 Left out, the list is `[{method: GET}, {method: HEAD}]` for a service with a
 `busy.probe` (its jobs are submitted by POST, and the probe tracks them) and
 empty otherwise, since any request to a synchronous API may be GPU work. An
-explicit `[]` turns it off. A matching request to a running service is
+explicit `[]` turns it off. On a service with `models` the match comes before
+the model lookup: the request is for the server, not for the model in its
+body (gpusched-4sk: bursts of `POST /api/show` each booked a 21 GB model and
+evicted Parakeet from an empty GPU). A matching request to a running service is
 admitted at once with no reservation and is not counted in flight: it does
 not make the service busy, restart its grace or postpone its idle stop. If
 the service is stopped, starting or being unloaded, the request goes through
@@ -394,6 +397,30 @@ its `507` hold runs.
 **Idle stop.** An idle service is stopped after `idle_stop_after` even if no
 other service needs the room. This matches Sablier's 30 minutes today. Set it
 to `0` for services that should stay warm for as long as there is room.
+
+**Keep loaded** (gpusched-4sk). Without it an evicted service comes back only
+with its next request, which pays for the load (about 35 s for Parakeet).
+A `keep_loaded` service has no idle stop, is evicted after every other idle
+service (but before one whose grace was just ended), and is reloaded by
+gpusched itself:
+
+- When: it is stopped, or running with its model not loaded (it holds less
+  than half of `keep_loaded.vram_mib`); the queue is empty; no unit is
+  starting or unloading; and `keep_loaded.vram_mib − used` fits in the
+  headroom. All of that must hold for `settle`, so back-to-back jobs do not
+  make it go in and out.
+- It uses free VRAM only. It never evicts a service or ends a grace, so an
+  idle service that fills the GPU keeps it out until that one stops.
+- The reload reserves `keep_loaded.vram_mib`, starts the service, waits for
+  `ready`, and runs `warm`. Until a request joins it, it is an eviction
+  candidate for any job, batch included: it is cancelled, and the unload
+  starts once the start has ended, so a start never lands after the stop.
+  The reservation is held until then.
+- A reload is not a use: no grace follows it.
+- Failures back off from 1 to 30 minutes. A request that joined a reload
+  whose `warm` failed is still served; the service loads its model for it.
+
+A candidate that holds no VRAM is never evicted, since that frees nothing.
 
 **Parked services** (gpusched-v4a). When an `http` unload action frees the
 VRAM and actions remain after it (ComfyUI: `/free`, then `stop`), the

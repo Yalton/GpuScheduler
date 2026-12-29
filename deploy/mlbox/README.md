@@ -93,7 +93,13 @@ bash ~/Documents/Docker/gpusched/smoke.sh kokoro whisper  # or no args for all
 Services start on the first request and stop after 30 min idle (Whisper:
 90 min, because dictation uses it all day), or sooner when another request
 needs the VRAM. Whisper's own idle timer is off (`ASR_IDLE_TIMEOUT=0` in
-`~/Documents/Docker/Whisper_API/.env`), so gpusched's is the only one. A request that waits gets an
+`~/Documents/Docker/Whisper_API/.env`), so gpusched's is the only one. Parakeet is
+the exception: it is kept loaded (`keep_loaded`, gpusched-4sk). A job that needs
+the room evicts it, and gpusched loads it again, with no request, 30 s after
+there is room and nothing is queued. After an Ollama job that is Ollama's own
+keep-alive (about 3 min) plus the load. `/status` marks it `keep_loaded`; the
+log lines are `start` with `reason: keep_loaded`, then `reloaded`. To keep it out,
+unload it by hand; it stays out until its next request. A request that waits gets an
 `X-GPU-Wait-Ms` response header. A request waits in the queue as long as it needs
 (no `queue_timeout`, so no 503 for waiting). Whisper, Kokoro, speaker and Ollama stay busy
 for 10 s after their last request (`busy.grace`), the web UIs (A1111,

@@ -74,19 +74,22 @@ const (
 // Service is one GPU service. After Load, every *Duration field is non-nil:
 // values the service leaves out come from Defaults.
 type Service struct {
-	Name          string    `yaml:"-"`
-	Listen        string    `yaml:"listen"`
-	Upstream      string    `yaml:"upstream"`
-	Lifecycle     Lifecycle `yaml:"lifecycle"`
-	Ready         *Ready    `yaml:"ready"`
-	VRAMMiB       int       `yaml:"vram_mib"`
-	Priority      Priority  `yaml:"priority"`
-	Pin           bool      `yaml:"pin"`
-	QueueTimeout  *Duration `yaml:"queue_timeout"`
-	IdleStopAfter *Duration `yaml:"idle_stop_after"`
-	StartTimeout  *Duration `yaml:"start_timeout"`
-	Busy          Busy      `yaml:"busy"`
-	Unload        []Action  `yaml:"unload"`
+	Name      string    `yaml:"-"`
+	Listen    string    `yaml:"listen"`
+	Upstream  string    `yaml:"upstream"`
+	Lifecycle Lifecycle `yaml:"lifecycle"`
+	Ready     *Ready    `yaml:"ready"`
+	VRAMMiB   int       `yaml:"vram_mib"`
+	Priority  Priority  `yaml:"priority"`
+	Pin       bool      `yaml:"pin"`
+	// KeepLoaded loads the service again whenever nothing else needs its
+	// VRAM. nil: off.
+	KeepLoaded    *KeepLoaded `yaml:"keep_loaded"`
+	QueueTimeout  *Duration   `yaml:"queue_timeout"`
+	IdleStopAfter *Duration   `yaml:"idle_stop_after"`
+	StartTimeout  *Duration   `yaml:"start_timeout"`
+	Busy          Busy        `yaml:"busy"`
+	Unload        []Action    `yaml:"unload"`
 	// Passthrough lists the requests that start no GPU work (status polls,
 	// page loads). One that matches is admitted at once, with no reservation,
 	// while the service is running. nil (left out) defaults to GET and HEAD
@@ -333,6 +336,7 @@ func (c *Config) applyDefaults() {
 		if s.Priority == "" {
 			s.Priority = Interactive
 		}
+		s.applyKeepDefaults()
 		orDefault(&s.QueueTimeout, d.QueueTimeout.Duration)
 		orDefault(&s.IdleStopAfter, d.IdleStopAfter.Duration)
 		orDefault(&s.StartTimeout, d.StartTimeout.Duration)
@@ -415,6 +419,9 @@ func (c *Config) validate() error {
 		if s.VRAMMiB < 0 {
 			fail("%s.vram_mib: must not be negative", at)
 		}
+		if err := s.validateKeep(); err != nil {
+			fail("%s.keep_loaded: %v", at, err)
+		}
 		if s.Ready != nil && !strings.HasPrefix(s.Ready.Path, "/") {
 			fail("%s.ready.path: must start with /", at)
 		}
@@ -423,21 +430,7 @@ func (c *Config) validate() error {
 				fail("%s.busy.probe: %v", at, err)
 			}
 		}
-		for i := range s.Passthrough {
-			m := &s.Passthrough[i]
-			m.Method = strings.ToUpper(m.Method)
-			switch {
-			case m.Method == "" && m.Path == "":
-				fail("%s.passthrough[%d]: needs method, path or both", at, i)
-			case m.Path != "" && !strings.HasPrefix(m.Path, "/"):
-				fail("%s.passthrough[%d].path: must start with /", at, i)
-			}
-			switch m.Method {
-			case "", "GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS":
-			default:
-				fail("%s.passthrough[%d].method %q: not supported", at, i, m.Method)
-			}
-		}
+		s.validatePassthrough(at, fail)
 		for i, a := range s.Unload {
 			if err := a.validate(s.Lifecycle.Driver); err != nil {
 				fail("%s.unload[%d]: %v", at, i, err)
@@ -530,6 +523,24 @@ func (c *Config) validate() error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+func (s *Service) validatePassthrough(at string, fail func(string, ...any)) {
+	for i := range s.Passthrough {
+		m := &s.Passthrough[i]
+		m.Method = strings.ToUpper(m.Method)
+		switch {
+		case m.Method == "" && m.Path == "":
+			fail("%s.passthrough[%d]: needs method, path or both", at, i)
+		case m.Path != "" && !strings.HasPrefix(m.Path, "/"):
+			fail("%s.passthrough[%d].path: must start with /", at, i)
+		}
+		switch m.Method {
+		case "", "GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS":
+		default:
+			fail("%s.passthrough[%d].method %q: not supported", at, i, m.Method)
+		}
+	}
 }
 
 func (l Lifecycle) validate() error {
