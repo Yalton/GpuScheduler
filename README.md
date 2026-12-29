@@ -106,14 +106,14 @@ It is loaded again once its VRAM is free, nothing is queued and no service is st
 | Field | Default | Meaning |
 |---|---|---|
 | `settle` | `30s` | How long there must have been room, with nothing queued |
-| `vram_mib` | the service's peak | What loading reserves: what the service holds when loaded and idle. Smaller than the peak, so it can load beside another service |
+| `vram_mib` | the service's peak | What loading reserves: the most the service holds while it loads and runs `warm`, which can be well above what it holds idle afterwards. If that is less than the service's peak, set it, so the service can load beside another one |
 | `warm` | none | For a service that loads its model on the first request: `{http: {method, path, body}}` to the upstream, or `{exec: [command, args...]}` run inside its container (drivers `docker` and `compose`; exit code 0 means loaded). Bounded at 5 minutes |
 
 ```yaml
 asr:
   vram_mib: 7000            # peak of a long job
   keep_loaded:
-    vram_mib: 3500          # loaded and idle
+    vram_mib: 5600          # peak while loading and warming
     warm: { http: { path: /load } }
 ```
 
