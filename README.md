@@ -83,18 +83,41 @@ One YAML file, default `/etc/gpusched.yaml`. Unknown keys are errors. Durations 
 | `vram_mib` | 0 (unknown) | Floor and initial guess for the peak. A higher learned peak wins |
 | `priority` | `interactive` | `interactive` or `batch`. Interactive requests are served first |
 | `pin` | `false` | Never evict this service |
+| `keep_loaded` | `false` | Keep this service loaded while nothing else needs its VRAM: `true`, or a mapping; see below |
 | `queue_timeout` | `defaults.queue_timeout` | Per-service queue wait; `0` = no deadline |
 | `idle_stop_after` | `defaults.idle_stop_after` | Per-service idle stop |
 | `start_timeout` | `defaults.start_timeout` | Per-service dead-process guard; at least `1h` |
 | `busy.probe` | none | Probe for jobs that outlive the HTTP call: `path`, `expr`, `interval` (default `1s`) and `timeout` (default `5s`, per request); see below |
 | `busy.grace` | `defaults.busy_grace` | Per-service grace after the last request. Protects against batch requests and idle stop only; an interactive request may end it |
-| `passthrough` | `[{method: GET}, {method: HEAD}]` with a `busy.probe`, else none | Requests that start no GPU work (status polls, page loads): a list of `{method, path}` matchers, path is a prefix, both must match when both are set. A match to a running service is proxied at once with no reservation and does not make it busy. `[]` turns it off |
+| `passthrough` | `[{method: GET}, {method: HEAD}]` with a `busy.probe`, else none | Requests that start no GPU work (status polls, page loads): a list of `{method, path}` matchers, path is a prefix, both must match when both are set. A match to a running service is proxied at once with no reservation and does not make it busy. `[]` turns it off. On a service with `models`, a match goes to the server itself even if the body names a model, so list the calls that load none (Ollama's `POST /api/show`) |
 | `unload` | none | Ordered unload actions: `{http: {method, path, body}}` or `stop`. `method` defaults to `POST`; `GET`, `POST`, `PUT`, `DELETE`, `PATCH` are allowed. `stop` is not allowed with driver `none` |
 | `models` | none | Per-model units for Ollama-style servers; see below |
 
 Without `unload`, a service is unloaded the way its driver stops it.
 
 An unload stops at the first action that frees the VRAM. If that is an `http` action and actions remain (ComfyUI: `/free`, then `stop`), the service keeps running with what it still holds (a CUDA context) and shows as `parked`: it counts as stopped for admission, its leftover VRAM counts as its own, and passthrough requests still reach it. The remaining actions run when `idle_stop_after` has passed since its last use, when it is evicted to make room, or on a manual unload. A request that needs the GPU starts it again (a no-op start, since it is running).
+
+### Keep a service loaded
+
+`pin` makes jobs that need the room fail or wait, and `idle_stop_after: 0` only stops the idle stop: once evicted, the service stays out until its next request, which then waits for the load. `keep_loaded` is for a service that should answer at once but must not be in the way. gpusched loads it at start, evicts it only for a job that needs the room (after every other idle service), and loads it again without a request.
+
+It is loaded again once its VRAM is free, nothing is queued and no service is starting or stopping, all for `settle`. It only takes free VRAM: it never evicts another service, so it waits until an idle one that fills the GPU stops or unloads. A job that needs the room while it is loading stops the load and goes first. A request for the service itself joins the load. A failed load is tried again after 1 minute, then 2, up to 30. After a manual unload the service stays out until its next request.
+
+| Field | Default | Meaning |
+|---|---|---|
+| `settle` | `30s` | How long there must have been room, with nothing queued |
+| `vram_mib` | the service's peak | What loading reserves: what the service holds when loaded and idle. Smaller than the peak, so it can load beside another service |
+| `warm` | none | For a service that loads its model on the first request: `{http: {method, path, body}}` to the upstream, or `{exec: [command, args...]}` run inside its container (drivers `docker` and `compose`; exit code 0 means loaded). Bounded at 5 minutes |
+
+```yaml
+asr:
+  vram_mib: 7000            # peak of a long job
+  keep_loaded:
+    vram_mib: 3500          # loaded and idle
+    warm: { http: { path: /load } }
+```
+
+`keep_loaded` cannot be combined with `idle_stop_after` or `models`.
 
 ### Lifecycle drivers
 
@@ -126,7 +149,7 @@ busy:
   probe: { path: /sdapi/v1/progress, expr: '.state.job_count > 0 or .progress > 0' }
 ```
 
-With a `busy.probe`, GET and HEAD requests pass straight through while the service runs (`passthrough`), so a client polling ComfyUI's `/history` or loading a web UI page does not wait for VRAM. For a synchronous API, where any request may be GPU work, list the light ones yourself, for example `passthrough: [{ method: GET }]` for Ollama (`/api/tags`, `/api/ps`).
+With a `busy.probe`, GET and HEAD requests pass straight through while the service runs (`passthrough`), so a client polling ComfyUI's `/history` or loading a web UI page does not wait for VRAM. For a synchronous API, where any request may be GPU work, list the light ones yourself, for example `passthrough: [{ method: GET }, { method: POST, path: /api/show }]` for Ollama (`/api/tags`, `/api/ps`, model details).
 
 Check an expression against the live service first: `curl -s host:port/queue | jq '(.queue_running + .queue_pending) | length > 0'`.
 
@@ -189,7 +212,7 @@ All on `admin.listen`.
 
 Every proxied response carries `X-GPU-Wait-Ms`, the time spent waiting for admission. A client can send `X-GPU-Priority: batch` to lower its own request.
 
-Metrics: `gpusched_admissions_total`, `gpusched_passthrough_total` (light requests, not counted in admissions), `gpusched_rejections_total`, `gpusched_queue_wait_seconds`, `gpusched_evictions_total` (by reason: evict, idle, manual), `gpusched_unload_failures_total`, `gpusched_cold_starts_total`, `gpusched_start_failures_total`, `gpusched_queue_length`, `gpusched_vram_used_mib`, `gpusched_vram_peak_mib`, `gpusched_vram_reserved_mib`, `gpusched_unit_state` and `gpusched_gpu_mib` (kinds: total, used, foreign, reserve, headroom).
+Metrics: `gpusched_admissions_total`, `gpusched_passthrough_total` (light requests, not counted in admissions), `gpusched_rejections_total`, `gpusched_queue_wait_seconds`, `gpusched_evictions_total` (by reason: evict, idle, manual), `gpusched_unload_failures_total`, `gpusched_cold_starts_total` (`keep_loaded` loads included), `gpusched_start_failures_total`, `gpusched_queue_length`, `gpusched_vram_used_mib`, `gpusched_vram_peak_mib`, `gpusched_vram_reserved_mib`, `gpusched_unit_state` and `gpusched_gpu_mib` (kinds: total, used, foreign, reserve, headroom).
 
 ## How admission and eviction work
 

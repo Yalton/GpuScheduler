@@ -78,9 +78,36 @@ services:
     priority: interactive
     busy: { grace: 10s }
     # Clients move over from Whisper one at a time (owner decision
-    # 2026-12-13), dictation included, so keep it loaded like whisper. The
-    # container's own idle timer is off (ASR_IDLE_TIMEOUT=0).
-    idle_stop_after: 90m
+    # 2026-12-13), dictation included, so it is kept loaded: loaded at start,
+    # evicted only when a job needs the room (after every other idle service),
+    # and loaded again once there is room and nothing is queued (gpusched-4sk).
+    # The container's own idle timer is off (ASR_IDLE_TIMEOUT=0).
+    keep_loaded:
+      settle: 30s
+      # Idle it holds about 3100. vram_mib above stays the peak of a real job
+      # (a long file), which a reload does not run.
+      vram_mib: 3500
+      # The container starts in seconds but loads the model on its first
+      # transcription (about 35 s), so send it one: a second of silence. It
+      # runs inside the container, where the API token already is.
+      warm:
+        exec:
+          - python3
+          - -c
+          - |
+            import io, os, urllib.request, wave
+            buf = io.BytesIO()
+            with wave.open(buf, "wb") as w:
+                w.setnchannels(1); w.setsampwidth(2); w.setframerate(16000)
+                w.writeframes(bytes(32000))
+            b = "warm"
+            body = (f'--{b}\r\nContent-Disposition: form-data; name="model"\r\n\r\nparakeet\r\n'
+                    f'--{b}\r\nContent-Disposition: form-data; name="file"; filename="a.wav"\r\n'
+                    f'Content-Type: audio/wav\r\n\r\n').encode() + buf.getvalue() + f"\r\n--{b}--\r\n".encode()
+            urllib.request.urlopen(urllib.request.Request(
+                "http://localhost:8000/v1/audio/transcriptions", body,
+                {"Content-Type": f"multipart/form-data; boundary={b}",
+                 "Authorization": "Bearer " + os.environ.get("AUTH_TOKEN", "")}))
     unload: [stop]
 
   kokoro:
@@ -161,8 +188,19 @@ services:
     vram_mib: 600
     priority: interactive
     busy: { grace: 10s }      # applies to every model unit too
-    # /api/tags, /api/ps, /api/version: no model is loaded by a GET.
-    passthrough: [{ method: GET }, { method: HEAD }]
+    # Requests that load no model go straight to the server, even when the
+    # body names one: /api/tags, /api/ps and /api/version (GET), and the
+    # listed calls. Model-list pollers send /api/show in bursts; each one used
+    # to book the model's full VRAM and evict other services (gpusched-4sk).
+    passthrough:
+      - { method: GET }
+      - { method: HEAD }
+      - { method: POST, path: /api/show }
+      - { method: POST, path: /api/pull }
+      - { method: POST, path: /api/push }
+      - { method: POST, path: /api/copy }
+      - { method: POST, path: /api/create }
+      - { method: DELETE, path: /api/delete }
     models:
       key: json:.model
       unload: { http: { method: POST, path: /api/generate, body: '{"model":"{{.Model}}","keep_alive":0}' } }

@@ -109,6 +109,7 @@ type Broker struct {
 	wg      sync.WaitGroup
 	busy    map[string]bool         // last busy state reported to Hooks.Busy
 	unloads map[string][]chan error // Unload callers waiting, by unit
+	reloads map[string]*reload      // keep_loaded reloads in progress, by unit
 }
 
 var _ Scheduler = (*Broker)(nil)
@@ -131,6 +132,7 @@ func NewBroker(opt Options) *Broker {
 		waiters: map[uint64]*waiter{},
 		busy:    map[string]bool{},
 		unloads: map[string][]chan error{},
+		reloads: map[string]*reload{},
 	}
 	for _, u := range opt.Units {
 		b.units[u.Name] = u
@@ -272,6 +274,9 @@ func (b *Broker) Close() {
 	if b.stop != nil {
 		b.stop()
 	}
+	for _, r := range b.reloads {
+		r.cancel() // nobody waits for them
+	}
 	b.mu.Unlock()
 	b.wg.Wait()
 }
@@ -303,8 +308,12 @@ func (b *Broker) evaluateLocked() {
 				w.ch <- result{err: d.Rejection}
 			}
 		case DecideStart:
-			b.opt.Log.Info("start", "unit", d.Unit, "need_mib", d.NeedMiB, "headroom_mib", d.HeadroomMiB)
-			b.spawn(func() { b.runStart(d.Unit) })
+			b.opt.Log.Info("start", "unit", d.Unit, "reason", d.Reason, "need_mib", d.NeedMiB, "headroom_mib", d.HeadroomMiB)
+			if d.Reason == ReasonKeep {
+				b.startReloadLocked(d.Unit)
+			} else {
+				b.spawn(func() { b.runStart(d.Unit) })
+			}
 		case DecideEndGrace:
 			b.opt.Log.Info("grace ended", "unit", d.Unit, "for", d.For, "used_mib", d.UsedMiB,
 				"need_mib", d.NeedMiB, "headroom_mib", d.HeadroomMiB)
@@ -388,21 +397,28 @@ func (b *Broker) control(unit string) (Control, UnitConfig) {
 	return b.opt.Controls[unit], b.units[unit]
 }
 
+func startTimeout(cfg UnitConfig) time.Duration {
+	if cfg.StartTimeout <= 0 {
+		return config.DefaultStartTimeout
+	}
+	return cfg.StartTimeout
+}
+
+func startAndWait(ctx context.Context, ctl Control, unit string) error {
+	if ctl == nil {
+		return errNoControl(unit)
+	}
+	if err := ctl.Start(ctx); err != nil {
+		return err
+	}
+	return ctl.WaitReady(ctx)
+}
+
 func (b *Broker) runStart(unit string) {
 	ctl, cfg := b.control(unit)
-	timeout := cfg.StartTimeout
-	if timeout <= 0 {
-		timeout = config.DefaultStartTimeout
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(context.Background(), startTimeout(cfg))
 	defer cancel()
-	err := errNoControl(unit)
-	if ctl != nil {
-		err = ctl.Start(ctx)
-		if err == nil {
-			err = ctl.WaitReady(ctx)
-		}
-	}
+	err := startAndWait(ctx, ctl, unit)
 	if err != nil {
 		b.opt.Log.Warn("start failed", "unit", unit, "err", err)
 	} else {
@@ -417,6 +433,7 @@ func (b *Broker) runStart(unit string) {
 }
 
 func (b *Broker) runUnload(unit, reason string) {
+	b.abortReload(unit)
 	ctl, _ := b.control(unit)
 	ctx, cancel := context.WithTimeout(context.Background(), b.opt.UnloadTimeout)
 	defer cancel()

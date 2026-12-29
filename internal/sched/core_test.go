@@ -91,7 +91,8 @@ func (s *sim) snap() VRAMSnapshot {
 // eval runs Evaluate, checks the invariants, and applies the decisions.
 //
 // Invariants: a unit with requests in flight, a busy signal, or a start in
-// progress is never unloaded. A unit that is only in busy.grace is unloaded
+// progress is never unloaded, except a keep_loaded reload that no request
+// waits for. A unit that is only in busy.grace is unloaded
 // only as an eviction for an interactive request (gpusched-26j), never by idle
 // stop and never for a batch request, unless an interactive request ended its
 // grace earlier in the same evaluation (DecideEndGrace). A light admission goes to a loaded unit
@@ -100,7 +101,7 @@ func (s *sim) eval() {
 	s.t.Helper()
 	active, grace := map[string]bool{}, map[string]bool{}
 	for n, u := range s.c.units {
-		active[n] = u.active() || u.phase == Starting
+		active[n] = u.active() || (u.phase == Starting && !u.abortable())
 		grace[n] = u.busy(s.now) && !active[n]
 	}
 	interactiveFor := map[string]bool{}
@@ -146,6 +147,7 @@ func (s *sim) eval() {
 			if grace[d.Unit] && (d.Reason != "evict" || !interactiveFor[d.For]) && !endedGrace[d.Unit] {
 				s.t.Fatalf("%s: unloaded %s in grace (reason %s, for %q, not an interactive request)", s.now.Sub(t0), d.Unit, d.Reason, d.For)
 			}
+			delete(s.starting, d.Unit) // an aborted reload
 			s.unloads = append(s.unloads, d.Unit)
 			s.pendingU[d.Unit] = true
 		}
@@ -786,6 +788,19 @@ func TestStatus(t *testing.T) {
 // is ever unloaded, if a unit in grace is unloaded other than for an
 // interactive request, or if the headroom goes negative.
 func TestNothingBusyIsEvicted(t *testing.T) {
+	randomOps(t, func(r *rand.Rand, u *UnitConfig) { u.Pin = r.Intn(8) == 0 })
+}
+
+// The same with keep_loaded units: reloads and aborted reloads join in.
+func TestNothingBusyIsEvictedKeepLoaded(t *testing.T) {
+	randomOps(t, func(r *rand.Rand, u *UnitConfig) {
+		if r.Intn(2) == 0 {
+			u.Keep = &KeepConfig{Settle: 20 * time.Second, VRAMMiB: specs[u.Name].held}
+		}
+	})
+}
+
+func randomOps(t *testing.T, mod func(*rand.Rand, *UnitConfig)) {
 	names := []string{"a1111", "ace", "kokoro", "speaker", "wan", "whisper"}
 	for seed := int64(1); seed <= 200; seed++ {
 		t.Run(fmt.Sprint(seed), func(t *testing.T) {
@@ -793,7 +808,7 @@ func TestNothingBusyIsEvicted(t *testing.T) {
 			s := newSim(t, testUnits(func(u *UnitConfig) {
 				u.Grace = time.Duration(r.Intn(3)) * 30 * time.Second
 				u.IdleStopAfter = time.Duration(r.Intn(3)) * 5 * time.Minute
-				u.Pin = r.Intn(8) == 0
+				mod(r, u)
 			}))
 			s.allow507 = true
 			for step := 0; step < 300; step++ {

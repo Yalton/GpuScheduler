@@ -30,6 +30,9 @@ services:
     # will then admit this service alone on the GPU the first time.
     vram_mib: 5500
     priority: interactive
+    # Optional: load it at start and again whenever nothing else needs the
+    # VRAM, instead of an idle stop. See keep_loaded in the README.
+    # keep_loaded: true
 
   # A service that accepts a job and returns at once. The HTTP call ends long
   # before the GPU work does, so a probe says when it is really finished.
@@ -68,6 +71,8 @@ services:
     # on an RTX 4090) plus margin: a model's memory that the runner still
     # holds just after its unload then does not count as permanent.
     vram_mib: 600
+    # Calls that load no model need no VRAM, even when they name a model.
+    passthrough: [{ method: GET }, { method: HEAD }, { method: POST, path: /api/show }, { method: POST, path: /api/pull }]
     models:
       key: json:.model
       unload: { http: { method: POST, path: /api/generate, body: '{"model":"{{.Model}}","keep_alive":0}' } }

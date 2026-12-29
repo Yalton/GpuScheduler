@@ -31,109 +31,6 @@ const NeverFitsHold = 5 * time.Second
 // jobHistory is how many finished job durations the rolling mean covers.
 const jobHistory = 8
 
-// UnitConfig is the scheduling view of one unit: a service, or later one model
-// of a multi-model service keyed "service/model".
-type UnitConfig struct {
-	Name          string
-	Listen        string
-	VRAMMiB       int // floor and initial guess for the peak; 0 = unknown
-	Pin           bool
-	QueueTimeout  time.Duration
-	IdleStopAfter time.Duration // 0 = never
-	Grace         time.Duration
-	StartTimeout  time.Duration
-}
-
-// UnitsFromConfig builds one unit per configured service, in name order. A
-// service with a models block is followed by one unit per model listed in
-// models.vram_mib (in name order); models first seen in requests or in
-// /api/ps are added later with Broker.AddUnit (internal/models).
-//
-// The service unit of a models service stands for the server itself (requests
-// with no model). Its models are separate units, so it is pinned (it cannot be
-// unloaded as a whole) and, without a vram_mib, gets a nominal 1 MiB peak
-// instead of "unknown", which would make every model-less request (/api/tags)
-// wait for the whole GPU.
-func UnitsFromConfig(cfg *config.Config) []UnitConfig {
-	var out []UnitConfig
-	for _, name := range cfg.ServiceNames() {
-		s := cfg.Services[name]
-		u := serviceUnit(s)
-		u.Name = name
-		if s.Models != nil {
-			u.Pin = true
-			if u.VRAMMiB == 0 {
-				u.VRAMMiB = 1
-			}
-		}
-		out = append(out, u)
-		if s.Models == nil {
-			continue
-		}
-		models := make([]string, 0, len(s.Models.VRAMMiB))
-		for m := range s.Models.VRAMMiB {
-			models = append(models, m)
-		}
-		sort.Strings(models)
-		for _, m := range models {
-			mu := ModelUnit(s, m)
-			mu.Name = UnitKey(name, m)
-			out = append(out, mu)
-		}
-	}
-	return out
-}
-
-// ModelUnit is the unit for one model of a models service: the service's
-// timeouts and pin, and the model's models.vram_mib (0 = unknown).
-func ModelUnit(s *config.Service, model string) UnitConfig {
-	u := serviceUnit(s)
-	u.Name = UnitKey(s.Name, model)
-	u.VRAMMiB = 0
-	if s.Models != nil {
-		u.VRAMMiB = s.Models.VRAMMiB[model]
-	}
-	return u
-}
-
-// queueExpiry is when a request that arrived at now stops waiting. A zero
-// timeout means no deadline: the zero time, which never expires.
-func queueExpiry(now time.Time, timeout time.Duration) time.Time {
-	if timeout <= 0 {
-		return time.Time{}
-	}
-	return now.Add(timeout)
-}
-
-func serviceUnit(s *config.Service) UnitConfig {
-	return UnitConfig{
-		Name:          s.Name,
-		Listen:        s.Listen,
-		VRAMMiB:       s.VRAMMiB,
-		Pin:           s.Pin,
-		QueueTimeout:  dur(s.QueueTimeout),
-		IdleStopAfter: dur(s.IdleStopAfter),
-		Grace:         dur(s.Busy.Grace),
-		StartTimeout:  dur(s.StartTimeout),
-	}
-}
-
-func dur(d *config.Duration) time.Duration {
-	if d == nil {
-		return 0
-	}
-	return d.Duration
-}
-
-// UnitKey is the unit a request is for: "service", or "service/model" for a
-// model of a multi-model service.
-func UnitKey(service, model string) string {
-	if model == "" {
-		return service
-	}
-	return service + "/" + model
-}
-
 // VRAMSnapshot is one reading of the GPU, attributed to units.
 type VRAMSnapshot struct {
 	TotalMiB   int
@@ -185,7 +82,7 @@ type Decision struct {
 	Unit      string
 	Rejection *Rejection // for reject
 	Waited    time.Duration
-	Reason    string // for unload: "evict", "idle" or "manual"
+	Reason    string // for unload: "evict", "idle" or "manual"; for start: ReasonKeep, or ""
 	// Light marks an admission of a light request to a running unit: no
 	// reservation, not in flight, nothing to release.
 	Light bool
@@ -228,6 +125,7 @@ type unitState struct {
 	// (gpusched-v4a). Only meaningful while phase is Stopped.
 	parked  bool
 	waiters []*queued // admitted, waiting for the unit to be ready
+	keep    keepState // keep_loaded
 }
 
 type queued struct {
@@ -353,9 +251,10 @@ func (c *Core) effPeak(u *unitState, s VRAMSnapshot) int {
 	return c.jobPeakMiB(u, u.jobPeak, s)
 }
 
-// reserved: max(effPeak, used) for a busy or starting unit, used otherwise.
+// reserved: max(effPeak, used) for a busy or starting unit, and for a reload
+// until its unload has ended (it may still be allocating); used otherwise.
 func (c *Core) reserved(u *unitState, now time.Time, s VRAMSnapshot) int {
-	if u.phase == Starting || u.busy(now) {
+	if u.phase == Starting || u.keep.reloading || u.busy(now) {
 		return max(c.effPeak(u, s), used(u, s))
 	}
 	return used(u, s)
@@ -397,6 +296,9 @@ func (c *Core) need(u *unitState, q *queued, now time.Time, s VRAMSnapshot) int 
 func (c *Core) evictable(u *unitState, now time.Time, prio config.Priority) bool {
 	if u.phase == Stopped && u.parked {
 		return !u.cfg.Pin && !now.Before(u.skipUntil)
+	}
+	if u.abortable() {
+		return !u.cfg.Pin // nobody waits for it: any job goes first
 	}
 	if u.phase != Loaded || u.cfg.Pin || now.Before(u.skipUntil) || u.active() {
 		return false
@@ -547,8 +449,15 @@ func (c *Core) StartDone(now time.Time, unit string, err error) {
 	}
 	waiters := u.waiters
 	u.waiters = nil
+	reload := u.keep.reloading
+	u.keep.reloading = false
 	if err != nil {
 		u.phase = Stopped
+		u.extBusy = false // a busy signal from before the failure is void
+		u.keep.unloaded()
+		if reload {
+			u.keep.failed(now)
+		}
 		for _, q := range waiters {
 			if !q.upgrade && u.inFlight > 0 {
 				u.inFlight--
@@ -563,9 +472,14 @@ func (c *Core) StartDone(now time.Time, unit string, err error) {
 	}
 	u.phase = Loaded
 	u.parked = false
-	u.lastUsed = now
-	if u.inFlight == 0 {
-		u.lastEnd = now
+	if reload {
+		u.keep.loaded()
+	}
+	if !reload || len(waiters) > 0 { // a reload is not a use: no grace after it
+		u.lastUsed = now
+		if u.inFlight == 0 {
+			u.lastEnd = now
+		}
 	}
 	for _, q := range waiters {
 		c.out = append(c.out, Decision{Kind: DecideAdmit, ID: q.id, Unit: unit, Waited: now.Sub(q.arrived), Upgrade: q.upgrade})
@@ -582,6 +496,7 @@ func (c *Core) UnloadDone(now time.Time, unit string, err error) {
 	if u == nil || u.phase != Unloading {
 		return
 	}
+	u.keep.reloading = false
 	if err != nil {
 		u.phase = Loaded
 		if u.parked {
@@ -593,6 +508,7 @@ func (c *Core) UnloadDone(now time.Time, unit string, err error) {
 	u.phase = Stopped
 	u.parked = false
 	u.extBusy = false
+	u.keep.unloaded()
 }
 
 // SetParked marks a stopped unit as parked (its process still runs after an
@@ -641,10 +557,12 @@ func (c *Core) SetRunning(now time.Time, unit string, running bool) {
 		u.phase = Loaded
 		u.parked = false
 		u.lastUsed = now
+		u.keep.held = false
 	case !running && u.phase == Loaded:
 		u.phase = Stopped
 		u.inFlight, u.extBusy = 0, false
 		u.jobStarts = nil
+		u.keep.unloaded()
 	}
 }
 
@@ -658,7 +576,8 @@ var (
 // Unload asks for a manual unload of a loaded, not busy unit (admin API). It
 // returns nil and decides nothing if the unit is already stopped, unless it
 // is parked: then its remaining unload actions run. Pinned units may be
-// unloaded by hand. The DecideUnload decision comes out of the next Evaluate.
+// unloaded by hand, and a reload nobody waits for is given up. A keep_loaded
+// unit then stays out until its next request. The DecideUnload decision comes out of the next Evaluate.
 func (c *Core) Unload(now time.Time, unit string, s VRAMSnapshot) error {
 	u := c.units[unit]
 	switch {
@@ -666,16 +585,20 @@ func (c *Core) Unload(now time.Time, unit string, s VRAMSnapshot) error {
 		return ErrUnknownUnit
 	case u.phase == Stopped && u.parked:
 		u.phase = Unloading
+		u.keep.held = true
 		c.out = append(c.out, Decision{Kind: DecideUnload, Unit: unit, Reason: "manual", UsedMiB: used(u, s)})
 		return nil
 	case u.phase == Stopped:
+		u.keep.held = true
 		return nil
+	case u.abortable():
 	case u.phase != Loaded:
 		return ErrNotLoaded
 	case u.busy(now):
 		return ErrBusy
 	}
 	u.phase = Unloading
+	u.keep.held = true
 	c.out = append(c.out, Decision{Kind: DecideUnload, Unit: unit, Reason: "manual", UsedMiB: used(u, s)})
 	return nil
 }
@@ -801,6 +724,8 @@ func (c *Core) Evaluate(now time.Time, s VRAMSnapshot) []Decision {
 		}
 	}
 
+	c.reload(now, s)
+
 	out := c.out
 	c.out = nil
 	return out
@@ -921,6 +846,7 @@ func (c *Core) admit(q *queued, u *unitState, now time.Time, need, room int) {
 		u.jobStarts = append(u.jobStarts, now)
 	}
 	u.lastUsed = now
+	u.keep.held = false
 	switch u.phase {
 	case Stopped:
 		u.phase = Starting
@@ -955,7 +881,7 @@ func (c *Core) tryHead(q *queued, u *unitState, now time.Time, s VRAMSnapshot) b
 	pending := 0
 	for _, n := range c.order {
 		if o := c.units[n]; o.phase == Unloading {
-			pending += used(o, s)
+			pending += c.reserved(o, now, s)
 		}
 	}
 	if need <= room+pending {
@@ -975,9 +901,10 @@ func (c *Core) tryHead(q *queued, u *unitState, now time.Time, s VRAMSnapshot) b
 			grace = append(grace, o)
 			graceGain += c.reserved(o, now, s) - used(o, s)
 		}
-		if c.evictable(o, now, prio) {
+		// A unit that holds nothing frees nothing: leave it alone.
+		if g := c.evictGain(o, now, s); g > 0 && c.evictable(o, now, prio) {
 			cands = append(cands, o)
-			evictGain += used(o, s)
+			evictGain += g
 		}
 	}
 	if need > room+pending+graceGain+evictGain {
@@ -1006,13 +933,23 @@ func (c *Core) tryHead(q *queued, u *unitState, now time.Time, s VRAMSnapshot) b
 	if need <= room+pending {
 		return false // wait for those unloads
 	}
-	// Units past their grace go before units whose grace was just ended,
-	// each least recently used first.
+	// Units past their grace go first, then keep_loaded units, then units
+	// whose grace was just ended (someone may be between two requests), each
+	// least recently used first.
 	lru(cands)
-	sort.SliceStable(cands, func(i, j int) bool { return !inGrace[cands[i]] && inGrace[cands[j]] })
+	rank := func(o *unitState) int {
+		switch {
+		case inGrace[o]:
+			return 2
+		case o.cfg.Keep != nil:
+			return 1
+		}
+		return 0
+	}
+	sort.SliceStable(cands, func(i, j int) bool { return rank(cands[i]) < rank(cands[j]) })
 	gain, pick := 0, 0
 	for pick < len(cands) && need > room+pending+gain {
-		gain += used(cands[pick], s)
+		gain += c.evictGain(cands[pick], now, s)
 		pick++
 	}
 	for _, o := range cands[:pick] {
@@ -1069,7 +1006,7 @@ func (c *Core) tryBackfill(q *queued, u *unitState, head *queued, now time.Time,
 
 // NextWake is the next time Evaluate may decide something without any other
 // event: a queue timeout, a never-fits hold ending, a batch request aging, a grace period or eviction
-// skip ending, or an idle stop. Zero if none.
+// skip ending, an idle stop, or a keep_loaded reload falling due. Zero if none.
 func (c *Core) NextWake(now time.Time) time.Time {
 	var next time.Time
 	consider := func(t time.Time) {
@@ -1090,6 +1027,9 @@ func (c *Core) NextWake(now time.Time) time.Time {
 	}
 	for _, n := range c.order {
 		u := c.units[n]
+		for _, t := range u.keep.wakes(u.cfg.Keep) {
+			consider(t)
+		}
 		if u.phase == Stopped && u.parked {
 			consider(u.skipUntil)
 			if u.cfg.IdleStopAfter > 0 && !u.cfg.Pin {
@@ -1150,6 +1090,7 @@ func (c *Core) Status(now time.Time, s VRAMSnapshot) Status {
 			ReservedMiB:  c.reserved(u, now, s),
 			InFlight:     u.inFlight,
 			Pinned:       u.cfg.Pin,
+			KeepLoaded:   u.cfg.Keep != nil,
 			WaitEstimate: c.statusWait(u, now),
 		})
 	}
