@@ -312,6 +312,11 @@ seconds before either has allocated its memory.
 Light requests (passthrough, section 4) to a running service skip all of
 this: no reservation, no queue.
 
+A request whose client closes its connection leaves the queue. Go's server
+watches for that only once the request body has been read, so the proxy reads
+a body of up to 16 MiB before it asks for admission (gpusched-7qu). For a
+larger upload, a client that goes away is noticed only after admission.
+
 If X does not fit:
 
 1. Candidates for eviction: loaded services that are not busy, not in their

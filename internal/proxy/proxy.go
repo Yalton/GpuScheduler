@@ -4,8 +4,10 @@
 package proxy
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"math"
 	"net/http"
@@ -22,6 +24,11 @@ const (
 	HeaderPriority = "X-GPU-Priority" // a client sets "batch" to lower its own request
 	HeaderWaitMs   = "X-GPU-Wait-Ms"  // time the request spent waiting for admission
 )
+
+// maxHeldBody is the largest request body read before asking for admission. A
+// larger one is passed through unread, and its client is then only noticed
+// leaving once the request reaches the upstream.
+const maxHeldBody = 16 << 20
 
 // ModelResolver finds the model a request is for (internal/models). It must
 // leave r.Body readable from the start. "" means the service itself.
@@ -104,6 +111,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		req.Priority = config.Batch
 	}
 	if !req.Upgrade {
+		if err := holdBody(r); err != nil {
+			h.log.Debug("client gone during upload", "path", r.URL.Path, "err", err)
+			writeError(w, http.StatusBadRequest, "reading the request body: "+err.Error())
+			return
+		}
 		req.Light = h.light(r)
 	}
 	// A light request is for the server itself, even if its body names a model
@@ -152,6 +164,31 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set(HeaderWaitMs, strconv.FormatInt(t.Waited.Milliseconds(), 10))
 	h.rp.ServeHTTP(w, r)
+}
+
+// holdBody reads r's body into memory and leaves it readable from the start.
+// Go's server watches for a client closing its connection only once the body
+// has been read. With an unread upload, a request whose client gave up would
+// stay queued, and could evict another service for an answer nobody wants
+// (gpusched-7qu).
+func holdBody(r *http.Request) error {
+	if r.Body == nil || r.Body == http.NoBody {
+		return nil
+	}
+	buf, err := io.ReadAll(io.LimitReader(r.Body, maxHeldBody+1))
+	if err != nil {
+		return err
+	}
+	if len(buf) > maxHeldBody {
+		r.Body = struct {
+			io.Reader
+			io.Closer
+		}{io.MultiReader(bytes.NewReader(buf), r.Body), r.Body}
+		return nil
+	}
+	r.Body.Close()
+	r.Body = io.NopCloser(bytes.NewReader(buf))
+	return nil
 }
 
 // light reports whether r matches the service's passthrough list: a request
