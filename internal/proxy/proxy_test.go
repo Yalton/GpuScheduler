@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -392,5 +393,198 @@ func TestPassthroughSkipsModelLookup(t *testing.T) {
 		if last := reqs[len(reqs)-1]; last.Model != c.model || last.Light != c.light {
 			t.Errorf("%s: admission %+v, want model %q light %v", c.path, last, c.model, c.light)
 		}
+	}
+}
+
+type staticView struct{ snap sched.VRAMSnapshot }
+
+func (v staticView) Snapshot() sched.VRAMSnapshot { return v.snap }
+
+type funcControl struct {
+	start func(context.Context) error
+}
+
+func (f funcControl) Start(ctx context.Context) error     { return f.start(ctx) }
+func (f funcControl) WaitReady(ctx context.Context) error { return nil }
+func (f funcControl) Unload(ctx context.Context) error    { return nil }
+
+// gpusched-70p: when a container is stopped or recreated outside gpusched
+// while gpusched still believes it is running, a failed dial marks the unit
+// stopped and retries the start once within the same request instead of
+// returning 502.
+func TestDialFailureMarksStoppedAndRetriesStart(t *testing.T) {
+	// Reserve an ephemeral port, then close it so the first dial gets
+	// connection refused (simulating a container stopped outside gpusched).
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	ln.Close()
+
+	var (
+		starts atomic.Int32
+		srvMu  sync.Mutex
+		upSrv  *http.Server
+	)
+	t.Cleanup(func() {
+		srvMu.Lock()
+		s := upSrv
+		srvMu.Unlock()
+		if s != nil {
+			s.Close()
+		}
+	})
+
+	ctl := funcControl{start: func(ctx context.Context) error {
+		starts.Add(1)
+		l, err := net.Listen("tcp", addr)
+		if err != nil {
+			return err
+		}
+		s := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			b, _ := io.ReadAll(r.Body)
+			fmt.Fprintf(w, "ok:%s:%s", r.Method, b)
+		})}
+		srvMu.Lock()
+		upSrv = s
+		srvMu.Unlock()
+		go s.Serve(l)
+		return nil
+	}}
+
+	b := sched.NewBroker(sched.Options{
+		ReserveMiB: 512,
+		Units:      []sched.UnitConfig{{Name: "comfyui", VRAMMiB: 4000, Grace: time.Second}},
+		View:       staticView{sched.VRAMSnapshot{TotalMiB: 24000, UsedMiB: map[string]int{}}},
+		Controls:   map[string]sched.Control{"comfyui": ctl},
+	})
+	t.Cleanup(b.Close)
+	b.SetRunning("comfyui", true) // gpusched believes it is running
+
+	u, _ := url.Parse("http://" + addr)
+	svc := &config.Service{
+		Name:        "comfyui",
+		Priority:    config.Batch,
+		Lifecycle:   config.Lifecycle{Driver: "docker", Container: "wan22-comfyui"},
+		UpstreamURL: u,
+		Passthrough: []config.Matcher{{Method: http.MethodGet}},
+	}
+	p := httptest.NewServer(New(svc, b, slog.New(slog.DiscardHandler)))
+	t.Cleanup(p.Close)
+
+	// 1. POST with JSON body: first dial fails -> marks stopped -> starts -> succeeds with intact body.
+	resp, err := http.Post(p.URL+"/prompt", "application/json", strings.NewReader(`{"prompt":1}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(body) != `ok:POST:{"prompt":1}` {
+		t.Fatalf("POST after external stop: status=%d body=%q, want 200 ok:POST:{\"prompt\":1}", resp.StatusCode, body)
+	}
+	if starts.Load() != 1 {
+		t.Fatalf("starts = %d, want 1", starts.Load())
+	}
+
+	// 2. Stop upstream again while gpusched still thinks it's running; a light GET also recovers.
+	srvMu.Lock()
+	upSrv.Close()
+	srvMu.Unlock()
+	resp, err = http.Get(p.URL + "/queue")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(body) != "ok:GET:" {
+		t.Fatalf("GET after external stop: status=%d body=%q, want 200 ok:GET:", resp.StatusCode, body)
+	}
+	if starts.Load() != 2 {
+		t.Fatalf("starts = %d, want 2", starts.Load())
+	}
+}
+
+// A non-dial upstream error (connection accepted, then dropped mid-response)
+// must NOT retry, because the upstream may have already started the job.
+func TestNonDialErrorDoesNotRetry(t *testing.T) {
+	var hits, starts atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err == nil {
+			conn.Close() // drop after accepting: EOF, not a dial error
+		}
+	}))
+	t.Cleanup(up.Close)
+
+	b := sched.NewBroker(sched.Options{
+		ReserveMiB: 512,
+		Units:      []sched.UnitConfig{{Name: "comfyui", VRAMMiB: 4000, Grace: time.Second}},
+		View:       staticView{sched.VRAMSnapshot{TotalMiB: 24000, UsedMiB: map[string]int{}}},
+		Controls: map[string]sched.Control{"comfyui": funcControl{start: func(context.Context) error {
+			starts.Add(1)
+			return nil
+		}}},
+	})
+	t.Cleanup(b.Close)
+	b.SetRunning("comfyui", true)
+
+	u, _ := url.Parse(up.URL)
+	svc := &config.Service{Name: "comfyui", Priority: config.Batch, Lifecycle: config.Lifecycle{Driver: "docker"}, UpstreamURL: u}
+	p := httptest.NewServer(New(svc, b, slog.New(slog.DiscardHandler)))
+	t.Cleanup(p.Close)
+
+	resp, err := http.Post(p.URL+"/prompt", "application/json", strings.NewReader(`{"prompt":1}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502", resp.StatusCode)
+	}
+	if hits.Load() != 1 || starts.Load() != 0 {
+		t.Fatalf("hits=%d starts=%d, want 1 and 0 (no retry on non-dial error)", hits.Load(), starts.Load())
+	}
+}
+
+// If the upstream stays unreachable even after retrying start once, return 502
+// instead of looping.
+func TestDialFailureRetriesOnlyOnce(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	ln.Close()
+
+	var starts atomic.Int32
+	b := sched.NewBroker(sched.Options{
+		ReserveMiB: 512,
+		Units:      []sched.UnitConfig{{Name: "comfyui", VRAMMiB: 4000, Grace: time.Second}},
+		View:       staticView{sched.VRAMSnapshot{TotalMiB: 24000, UsedMiB: map[string]int{}}},
+		Controls: map[string]sched.Control{"comfyui": funcControl{start: func(context.Context) error {
+			starts.Add(1)
+			return nil // claims started, but port stays closed
+		}}},
+	})
+	t.Cleanup(b.Close)
+	b.SetRunning("comfyui", true)
+
+	u, _ := url.Parse("http://" + addr)
+	svc := &config.Service{Name: "comfyui", Priority: config.Batch, Lifecycle: config.Lifecycle{Driver: "docker"}, UpstreamURL: u}
+	p := httptest.NewServer(New(svc, b, slog.New(slog.DiscardHandler)))
+	t.Cleanup(p.Close)
+
+	resp, err := http.Get(p.URL + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502", resp.StatusCode)
+	}
+	if starts.Load() != 1 {
+		t.Fatalf("starts = %d, want 1", starts.Load())
 	}
 }

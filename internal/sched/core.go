@@ -417,6 +417,8 @@ func (c *Core) SetRunning(now time.Time, unit string, running bool) {
 		u.inFlight, u.extBusy = 0, false
 		u.jobStarts = nil
 		u.keep.unloaded()
+	case !running && u.phase == Stopped && u.parked:
+		u.parked = false
 	}
 }
 
