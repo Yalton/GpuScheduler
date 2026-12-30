@@ -1779,3 +1779,148 @@ func TestNoDeadlockWhenPeakExceedsCapacityAndNothingToEvict(t *testing.T) {
 		}
 	})
 }
+
+// gpusched-2st: an Ollama runner can hold more VRAM in NVML than /api/ps
+// reports as size_vram (e.g. qwen3-vl:8b: 11592 MiB total, 9738 size_vram,
+// 1854 MiB remainder on the pinned ollama service unit). Evicting the idle
+// model unit(s) releases that runner overhead on the pinned parent too, so a
+// batch request whose peak only fits once both the model (plus its runner
+// overhead) and another idle service unload must evict them immediately rather
+// than queueing until 503.
+func TestBatchEvictsIdleOllamaModelWithRunnerOverhead(t *testing.T) {
+	t.Run("exact incident numbers", func(t *testing.T) {
+		units := []UnitConfig{
+			{Name: "ollama", VRAMMiB: 600, Pin: true, QueueTimeout: 120 * time.Second, Grace: 10 * time.Second},
+			{Name: "ollama/qwen3-vl:8b", VRAMMiB: 9900, QueueTimeout: 120 * time.Second, Grace: 10 * time.Second},
+			{Name: "chatterbox", VRAMMiB: 5600, QueueTimeout: 120 * time.Second, Grace: 10 * time.Second},
+			{Name: "comfyui", VRAMMiB: 23400, QueueTimeout: 120 * time.Second, Grace: time.Minute},
+		}
+		c := NewCore(reserveMiB, units)
+		c.SetRunning(t0, "ollama", true)
+		c.SetRunning(t0, "ollama/qwen3-vl:8b", true)
+		c.SetLearnedPeak("ollama/qwen3-vl:8b", 9738)
+		c.SetRunning(t0, "chatterbox", true)
+
+		// total=24564, reserve=512, foreign=489 -> capacity=23563.
+		// capPeak(comfyui) = 23563 - min(1854, 600) = 22963.
+		// ollama runner holds 11592 total: 9738 on model unit + 1854 on pinned ollama.
+		snap := VRAMSnapshot{
+			TotalMiB:   totalMiB,
+			ForeignMiB: 489,
+			UsedMiB: map[string]int{
+				"ollama":             1854,
+				"ollama/qwen3-vl:8b": 9738,
+				"chatterbox":         5096,
+			},
+		}
+		t1 := t0.Add(time.Minute) // past grace for all units
+		id, rej := c.Enqueue(t1, snap, Request{Service: "comfyui", Priority: config.Batch})
+		if rej != nil {
+			t.Fatalf("enqueue comfyui: %v", rej)
+		}
+		ds := c.Evaluate(t1, snap)
+		var evicted []string
+		for _, d := range ds {
+			if d.Kind == DecideUnload {
+				evicted = append(evicted, d.Unit)
+			}
+		}
+		slices.Sort(evicted)
+		if !slices.Equal(evicted, []string{"chatterbox", "ollama/qwen3-vl:8b"}) {
+			t.Fatalf("evicted = %v (decisions %+v), want [chatterbox ollama/qwen3-vl:8b]", evicted, ds)
+		}
+		// Unloading qwen3-vl:8b exits its runner (freeing both 9738 and ollama's 1854),
+		// and stopping chatterbox frees 5096. comfyui must then start.
+		snap.UsedMiB["ollama/qwen3-vl:8b"] = 0
+		snap.UsedMiB["ollama"] = 0
+		snap.UsedMiB["chatterbox"] = 0
+		c.UnloadDone(t1, "ollama/qwen3-vl:8b", nil)
+		c.UnloadDone(t1, "chatterbox", nil)
+		ds = c.Evaluate(t1, snap)
+		if len(ds) != 1 || ds[0].Kind != DecideStart || ds[0].Unit != "comfyui" {
+			t.Fatalf("after unloads: decisions = %+v, want start comfyui", ds)
+		}
+		c.StartDone(t1, "comfyui", nil)
+		ds = c.Evaluate(t1, snap)
+		if len(ds) != 1 || ds[0].Kind != DecideAdmit || ds[0].ID != id {
+			t.Fatalf("after start: decisions = %+v, want admit %d", ds, id)
+		}
+	})
+
+	t.Run("does not assume parent runner frees while sibling model is busy", func(t *testing.T) {
+		units := []UnitConfig{
+			{Name: "ollama", VRAMMiB: 600, Pin: true, Grace: 10 * time.Second},
+			{Name: "ollama/qwen3-vl:8b", VRAMMiB: 9900, Grace: 10 * time.Second},
+			{Name: "ollama/mxbai", VRAMMiB: 1100, Grace: 10 * time.Second},
+			{Name: "comfyui", VRAMMiB: 23400, Grace: time.Minute},
+		}
+		c := NewCore(reserveMiB, units)
+		c.SetRunning(t0, "ollama", true)
+		c.SetRunning(t0, "ollama/qwen3-vl:8b", true)
+		c.SetRunning(t0, "ollama/mxbai", true)
+		c.SetBusy(t0, "ollama/mxbai", true)
+		snap := VRAMSnapshot{
+			TotalMiB:   totalMiB,
+			ForeignMiB: 489,
+			UsedMiB: map[string]int{
+				"ollama":             1854,
+				"ollama/qwen3-vl:8b": 9738,
+				"ollama/mxbai":       590,
+			},
+		}
+		t1 := t0.Add(time.Minute)
+		if _, rej := c.Enqueue(t1, snap, Request{Service: "comfyui", Priority: config.Batch}); rej != nil {
+			t.Fatalf("enqueue: %v", rej)
+		}
+		if ds := c.Evaluate(t1, snap); len(ds) != 0 {
+			t.Fatalf("while sibling ollama/mxbai is busy: decisions = %+v, want none", ds)
+		}
+	})
+
+	t.Run("two idle ollama models count parent overhead only once both are picked", func(t *testing.T) {
+		units := []UnitConfig{
+			{Name: "ollama", VRAMMiB: 600, Pin: true, Grace: 10 * time.Second},
+			{Name: "ollama/mxbai", VRAMMiB: 1100, Grace: 10 * time.Second},
+			{Name: "ollama/qwen3-vl:8b", VRAMMiB: 9900, Grace: 10 * time.Second},
+			{Name: "chatterbox", VRAMMiB: 5600, Grace: 10 * time.Second},
+			{Name: "ace", VRAMMiB: 18000, Grace: time.Minute},
+		}
+		c := NewCore(reserveMiB, units)
+		c.SetRunning(t0, "ollama", true)
+		c.SetRunning(t0, "ollama/mxbai", true)
+		c.SetRunning(t0, "ollama/qwen3-vl:8b", true)
+		c.SetRunning(t0, "chatterbox", true)
+		// Force LRU order: mxbai oldest, then qwen3-vl:8b, then chatterbox newest.
+		c.units["ollama/mxbai"].lastUsed = t0
+		c.units["ollama/qwen3-vl:8b"].lastUsed = t0.Add(time.Second)
+		c.units["chatterbox"].lastUsed = t0.Add(2 * time.Second)
+		// capacity=23563; headroom = 23563 - 2300 - 590 - 9738 - 5096 = 5839.
+		// Evicting both ollama models plus parent 2300 reaches 5839 + 12628 = 18467 >= 18000,
+		// sparing chatterbox.
+		snap := VRAMSnapshot{
+			TotalMiB:   totalMiB,
+			ForeignMiB: 489,
+			UsedMiB: map[string]int{
+				"ollama":             2300,
+				"ollama/mxbai":       590,
+				"ollama/qwen3-vl:8b": 9738,
+				"chatterbox":         5096,
+			},
+		}
+		t1 := t0.Add(time.Minute)
+		if _, rej := c.Enqueue(t1, snap, Request{Service: "ace", Priority: config.Batch}); rej != nil {
+			t.Fatalf("enqueue: %v", rej)
+		}
+		ds := c.Evaluate(t1, snap)
+		var evicted []string
+		for _, d := range ds {
+			if d.Kind == DecideUnload {
+				evicted = append(evicted, d.Unit)
+			}
+		}
+		slices.Sort(evicted)
+		if !slices.Equal(evicted, []string{"ollama/mxbai", "ollama/qwen3-vl:8b"}) {
+			t.Fatalf("evicted = %v, want both ollama models (sparing chatterbox)", evicted)
+		}
+	})
+}
