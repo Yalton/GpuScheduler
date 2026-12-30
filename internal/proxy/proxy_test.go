@@ -588,3 +588,153 @@ func TestDialFailureRetriesOnlyOnce(t *testing.T) {
 		t.Fatalf("starts = %d, want 1", starts.Load())
 	}
 }
+
+// gpusched-7x0: a GET poll configured in when_stopped gets a cheap synthetic
+// reply when the unit is stopped without starting it; once running (or parked)
+// it is forwarded to the upstream. A non-poll GET on a stopped unit with
+// idle-only profiles starts with idle_mib without evicting other services, and
+// a subsequent job POST raises the reservation to full peak and evicts.
+func TestWhenStoppedPollAndIdleOnlyProfileStart(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, "upstream:%s:%s", r.Method, r.URL.Path)
+	}))
+	t.Cleanup(up.Close)
+
+	var uiStarts, otherUnloads atomic.Int32
+	snapMu := sync.Mutex{}
+	snap := sched.VRAMSnapshot{TotalMiB: 24000, UsedMiB: map[string]int{"other": 6000}}
+	view := &dynView{mu: &snapMu, snap: &snap}
+
+	b := sched.NewBroker(sched.Options{
+		ReserveMiB: 512,
+		Units: []sched.UnitConfig{
+			{Name: "other", VRAMMiB: 6000, Grace: 0},
+			{Name: "webui", VRAMMiB: 20000, Grace: 0},
+		},
+		View: view,
+		Controls: map[string]sched.Control{
+			"other": funcControlUnload{unload: func(context.Context) error {
+				otherUnloads.Add(1)
+				snapMu.Lock()
+				snap.UsedMiB["other"] = 0
+				snapMu.Unlock()
+				return nil
+			}},
+			"webui": funcControl{start: func(context.Context) error {
+				uiStarts.Add(1)
+				snapMu.Lock()
+				snap.UsedMiB["webui"] = 500
+				snapMu.Unlock()
+				return nil
+			}},
+		},
+	})
+	t.Cleanup(b.Close)
+	b.SetRunning("other", true)
+
+	u, _ := url.Parse(up.URL)
+	profCfg := &config.Profiles{
+		Jobs:    []config.Matcher{{Method: http.MethodPost, Path: "/prompt"}},
+		IdleMiB: 1024,
+	}
+	matcher, err := profiles.New(profCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := &config.Service{
+		Name:        "webui",
+		Priority:    config.Batch,
+		Lifecycle:   config.Lifecycle{Driver: "docker", Container: "webui"},
+		UpstreamURL: u,
+		Passthrough: []config.Matcher{{Method: http.MethodGet}},
+		Profiles:    profCfg,
+		WhenStopped: []config.StoppedResponse{{
+			Method:      http.MethodGet,
+			Path:        "/queue",
+			Status:      http.StatusOK,
+			ContentType: "application/json",
+			Body:        `{"queue_running":[],"queue_pending":[]}`,
+		}},
+	}
+	p := httptest.NewServer(New(svc, b, slog.New(slog.DiscardHandler), WithProfiles(matcher)))
+	t.Cleanup(p.Close)
+
+	// 1. Background poll GET /queue while stopped: synthetic JSON, no start, no eviction.
+	resp, err := http.Get(p.URL + "/queue")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(body) != `{"queue_running":[],"queue_pending":[]}` {
+		t.Fatalf("stopped poll: status=%d body=%q", resp.StatusCode, body)
+	}
+	if resp.Header.Get("Content-Type") != "application/json" || resp.Header.Get(HeaderWaitMs) != "0" {
+		t.Fatalf("stopped poll headers: %v", resp.Header)
+	}
+	if uiStarts.Load() != 0 || otherUnloads.Load() != 0 {
+		t.Fatalf("stopped poll started=%d evicted=%d, want 0 and 0", uiStarts.Load(), otherUnloads.Load())
+	}
+
+	// 2. Opening the UI (GET /) starts webui with idle_mib=1024, without evicting other (6000 MiB).
+	resp, err = http.Get(p.URL + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(body) != "upstream:GET:/" {
+		t.Fatalf("GET /: status=%d body=%q", resp.StatusCode, body)
+	}
+	if uiStarts.Load() != 1 || otherUnloads.Load() != 0 {
+		t.Fatalf("GET / started=%d evicted=%d, want 1 and 0", uiStarts.Load(), otherUnloads.Load())
+	}
+
+	// 3. Once running, GET /queue goes to the real upstream.
+	resp, err = http.Get(p.URL + "/queue")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(body) != "upstream:GET:/queue" {
+		t.Fatalf("running poll: status=%d body=%q, want upstream:GET:/queue", resp.StatusCode, body)
+	}
+
+	// 4. First job POST /prompt raises reservation to full 20000 MiB peak and evicts other.
+	resp, err = http.Post(p.URL+"/prompt", "application/json", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(body) != "upstream:POST:/prompt" {
+		t.Fatalf("POST /prompt: status=%d body=%q", resp.StatusCode, body)
+	}
+	if otherUnloads.Load() != 1 {
+		t.Fatalf("POST /prompt evicted other %d times, want 1", otherUnloads.Load())
+	}
+}
+
+type dynView struct {
+	mu   *sync.Mutex
+	snap *sched.VRAMSnapshot
+}
+
+func (v *dynView) Snapshot() sched.VRAMSnapshot {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	m := make(map[string]int, len(v.snap.UsedMiB))
+	for k, val := range v.snap.UsedMiB {
+		m[k] = val
+	}
+	return sched.VRAMSnapshot{TotalMiB: v.snap.TotalMiB, ForeignMiB: v.snap.ForeignMiB, UsedMiB: m}
+}
+
+type funcControlUnload struct {
+	unload func(context.Context) error
+}
+
+func (f funcControlUnload) Start(context.Context) error      { return nil }
+func (f funcControlUnload) WaitReady(context.Context) error  { return nil }
+func (f funcControlUnload) Unload(ctx context.Context) error { return f.unload(ctx) }

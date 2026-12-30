@@ -101,9 +101,28 @@ type Service struct {
 	// when its request body names only the files of a known light workload
 	// (design section 4). Not with models.
 	Profiles *Profiles `yaml:"profiles"`
+	// WhenStopped lists synthetic replies served directly by the proxy when
+	// the unit is stopped (not running, starting, or parked), so background
+	// web UI polls do not cold-start the service (gpusched-7x0).
+	WhenStopped []StoppedResponse `yaml:"when_stopped"`
 
 	// UpstreamURL is Upstream parsed by Load.
 	UpstreamURL *url.URL `yaml:"-"`
+}
+
+// StoppedResponse is a cheap synthetic HTTP reply returned while a unit is
+// stopped so background polls (e.g. GET /queue) do not start it.
+type StoppedResponse struct {
+	Method      string `yaml:"method"`
+	Path        string `yaml:"path"`
+	Status      int    `yaml:"status"`
+	ContentType string `yaml:"content_type"`
+	Body        string `yaml:"body"`
+}
+
+// Match reports whether r's method and path match this stopped response.
+func (sr StoppedResponse) Match(method, path string) bool {
+	return (Matcher{Method: sr.Method, Path: sr.Path}).Match(method, path)
 }
 
 // Lifecycle says how to start and stop a service. Which fields apply depends
@@ -438,6 +457,7 @@ func (c *Config) validate() error {
 		}
 		s.validateModels(at, fail)
 		s.validateProfiles(at, fail)
+		s.validateWhenStopped(at, fail)
 	}
 	return errors.Join(errs...)
 }
@@ -495,13 +515,15 @@ func (s *Service) validateProfiles(at string, fail func(string, ...any)) {
 	if s.Models != nil {
 		fail("%s.profiles: not supported together with models", at)
 	}
-	if expr, ok := strings.CutPrefix(p.Key, "json:"); !ok {
-		fail("%s.profiles.key: %q: want json:<expression>", at, p.Key)
-	} else if _, err := gojq.Parse(expr); err != nil {
-		fail("%s.profiles.key: %v", at, err)
+	if len(p.Rules) > 0 || p.Key != "" {
+		if expr, ok := strings.CutPrefix(p.Key, "json:"); !ok {
+			fail("%s.profiles.key: %q: want json:<expression>", at, p.Key)
+		} else if _, err := gojq.Parse(expr); err != nil {
+			fail("%s.profiles.key: %v", at, err)
+		}
 	}
-	if len(p.Rules) == 0 {
-		fail("%s.profiles.rules: at least one rule is required", at)
+	if len(p.Rules) == 0 && p.IdleMiB == 0 {
+		fail("%s.profiles.rules: at least one rule (or idle_mib) is required", at)
 	}
 	if p.IdleMiB < 0 {
 		fail("%s.profiles.idle_mib: must not be negative", at)
@@ -533,6 +555,32 @@ func (s *Service) validateProfiles(at string, fail func(string, ...any)) {
 		}
 		if len(r.Within) == 0 {
 			fail("%s.profiles.rules[%d].within: at least one file is required", at, i)
+		}
+	}
+}
+
+func (s *Service) validateWhenStopped(at string, fail func(string, ...any)) {
+	for i := range s.WhenStopped {
+		sr := &s.WhenStopped[i]
+		sr.Method = strings.ToUpper(sr.Method)
+		switch {
+		case sr.Method == "" && sr.Path == "":
+			fail("%s.when_stopped[%d]: needs method, path or both", at, i)
+		case sr.Path != "" && !strings.HasPrefix(sr.Path, "/"):
+			fail("%s.when_stopped[%d].path: must start with /", at, i)
+		}
+		switch sr.Method {
+		case "", "GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS":
+		default:
+			fail("%s.when_stopped[%d].method %q: not supported", at, i, sr.Method)
+		}
+		if sr.Status == 0 {
+			sr.Status = 200
+		} else if sr.Status < 100 || sr.Status > 599 {
+			fail("%s.when_stopped[%d].status: %d: want 100..599", at, i, sr.Status)
+		}
+		if sr.ContentType == "" && sr.Body != "" {
+			sr.ContentType = "application/json"
 		}
 	}
 }

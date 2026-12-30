@@ -320,6 +320,51 @@ services:
 	}
 }
 
+func TestIdleOnlyProfilesAndWhenStopped(t *testing.T) {
+	c, err := Parse([]byte(`
+services:
+  ui:
+    listen: ":8188"
+    upstream: "http://c:8188"
+    lifecycle: { driver: docker, container: c }
+    vram_mib: 16000
+    profiles:
+      jobs: [{ method: post, path: /run }]
+      idle_mib: 600
+    when_stopped:
+      - { method: get, path: /queue, body: '{"queue_running":[],"queue_pending":[]}' }
+      - { method: get, path: /status, status: 204 }
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := c.Services["ui"]
+	if s.Profiles == nil || s.Profiles.IdleMiB != 600 || len(s.Profiles.Rules) != 0 || s.Profiles.Jobs[0].Method != "POST" {
+		t.Fatalf("profiles = %+v", s.Profiles)
+	}
+	if len(s.WhenStopped) != 2 {
+		t.Fatalf("when_stopped = %+v", s.WhenStopped)
+	}
+	if ws := s.WhenStopped[0]; ws.Method != "GET" || ws.Status != 200 || ws.ContentType != "application/json" {
+		t.Fatalf("when_stopped[0] = %+v", ws)
+	}
+	if ws := s.WhenStopped[1]; ws.Status != 204 || ws.ContentType != "" {
+		t.Fatalf("when_stopped[1] = %+v", ws)
+	}
+	// Invalid when_stopped entries fail validation.
+	for name, bad := range map[string]string{
+		"empty":      "when_stopped: [{}]",
+		"bad path":   "when_stopped: [{path: queue}]",
+		"bad status": "when_stopped: [{path: /queue, status: 999}]",
+		"bad method": "when_stopped: [{method: BOGUS, path: /queue}]",
+	} {
+		_, err := Parse([]byte("services:\n  a:\n    listen: ':1'\n    upstream: 'http://a:1'\n    lifecycle: {driver: none}\n    " + bad + "\n"))
+		if err == nil {
+			t.Errorf("%s: want error, got nil", name)
+		}
+	}
+}
+
 func TestNoDeadlineByDefault(t *testing.T) {
 	svc := "services:\n  a: {listen: ':1', upstream: 'http://a:1', lifecycle: {driver: none}}\n"
 	for name, y := range map[string]string{

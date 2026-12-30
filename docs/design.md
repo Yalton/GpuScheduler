@@ -271,7 +271,17 @@ with `idle_mib`, every other request, and every light or upgraded one,
 reserves `idle_mib` instead of the service's peak. Without it, opening
 ComfyUI's web UI on a stopped ComfyUI (a GET, then its WebSocket) cleared
 the GPU for a Wan job nobody had submitted, and a Qwen job sent within the
-following grace stayed at the full peak.
+following grace stayed at the full peak. A service that only wants an idle
+reservation (with every job reserving the service's own peak) may omit `key`
+and `rules` and set only `jobs` and `idle_mib` (gpusched-7x0).
+
+**Stopped-unit poll responses (`when_stopped`).** Background browser tabs
+left open on a stopped web UI poll endpoints such as `GET /queue`. Listing
+them under `when_stopped` (`method`, `path`, optional `status` defaulting to
+`200`, `content_type` defaulting to `application/json`, and `body`) answers
+those polls directly from the proxy while the unit is stopped (not running,
+starting, or parked), avoiding an unwanted cold start (gpusched-7x0). Once
+the unit is running or parked, the same requests pass through to the upstream.
 
 The key yields strings or arrays of strings. The first rule whose `within`
 lists every one of them gives the job's peak. A body that yields nothing,

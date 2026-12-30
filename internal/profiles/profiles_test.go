@@ -112,3 +112,34 @@ func TestPeakJobsAndIdle(t *testing.T) {
 		}
 	}
 }
+
+func TestIdleOnlyProfileWithoutKeyOrRules(t *testing.T) {
+	m, err := New(&config.Profiles{
+		Jobs:    []config.Matcher{{Method: "POST", Path: "/v1/image-to-3d"}},
+		IdleMiB: 600,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		method, path, body string
+		light              bool
+		wantPeak           int
+		wantName           string
+	}{
+		{"GET", "/healthz", "", true, 600, "idle"},
+		{"GET", "/v1/info", "", false, 600, "idle"},
+		{"POST", "/v1/unload", "", false, 600, "idle"},
+		{"POST", "/v1/image-to-3d", "multipart-bytes", false, 0, ""},
+	} {
+		r := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+		peak, name := m.Peak(r, tc.light)
+		if peak != tc.wantPeak || name != tc.wantName {
+			t.Errorf("%s %s light=%v: got (%d, %q), want (%d, %q)", tc.method, tc.path, tc.light, peak, name, tc.wantPeak, tc.wantName)
+		}
+		b, _ := io.ReadAll(r.Body)
+		if string(b) != tc.body {
+			t.Errorf("%s %s: body mutated", tc.method, tc.path)
+		}
+	}
+}

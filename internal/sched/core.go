@@ -474,6 +474,13 @@ func (c *Core) Phase(unit string) Phase {
 	return Stopped
 }
 
+// Stopped reports whether a unit is stopped and not parked (its process is not
+// running).
+func (c *Core) Stopped(unit string) bool {
+	u := c.units[unit]
+	return u != nil && u.phase == Stopped && !u.parked
+}
+
 // Evaluate runs the queue and the idle timers and returns every decision made
 // since the last call.
 func (c *Core) Evaluate(now time.Time, s VRAMSnapshot) []Decision {
