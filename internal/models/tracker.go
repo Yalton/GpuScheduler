@@ -792,6 +792,20 @@ func (t *Tracker) started(model string) {
 	t.PollSoon()
 }
 
+// unloaded drops model from expected once an unload succeeds so a model that
+// never appeared in /api/ps does not keep attributing server or foreign VRAM
+// growth to its stopped unit until StartGrace expires (gpusched-of5).
+func (t *Tracker) unloaded(model string) {
+	t.mu.Lock()
+	_, wasExpected := t.expected[model]
+	delete(t.expected, model)
+	l := copyLoaded(t.loaded)
+	t.mu.Unlock()
+	if wasExpected && t.opt.OnPoll != nil {
+		t.opt.OnPoll(l)
+	}
+}
+
 // gone polls the probe until model is no longer listed.
 func (t *Tracker) gone(model string) lifecycle.ReleaseFunc {
 	return func(ctx context.Context) error {
@@ -832,5 +846,8 @@ func (c *modelControl) WaitReady(context.Context) error { return nil }
 func (c *modelControl) Unload(ctx context.Context) error {
 	u := &lifecycle.Unloader{Release: c.t.gone(c.model), Client: c.t.opt.Client}
 	_, err := u.UnloadModel(ctx, c.t.svc, c.model)
+	if err == nil {
+		c.t.unloaded(c.model)
+	}
 	return err
 }

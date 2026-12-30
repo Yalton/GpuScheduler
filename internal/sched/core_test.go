@@ -1438,3 +1438,112 @@ func TestParkedUnitIsEvicted(t *testing.T) {
 	s.settle()
 	s.mustAdmitted(id, true)
 }
+
+// gpusched-of5: a sole idle service whose peak exceeds capacity must not
+// permanently deadlock when nothing else can be evicted.
+func TestNoDeadlockWhenPeakExceedsCapacityAndNothingToEvict(t *testing.T) {
+	t.Run("stopped non-parked unit holds residual VRAM", func(t *testing.T) {
+		// Exact numbers from mlbox 2026-12-13 (gpusched-of5):
+		// total=24564, reserve=512, foreign=1357 -> capacity=22695.
+		// comfyui idle with used=10066, vram_mib=23400, learned=15364.
+		// Another stopped (non-parked) unit holds 25 MiB -> headroom=12604,
+		// previously need=22695-10066=12629 > 12604 -> permanent deadlock.
+		units := []UnitConfig{
+			{Name: "comfyui", VRAMMiB: 23400, QueueTimeout: 0, Grace: time.Minute},
+			{Name: "stray", VRAMMiB: 2000, QueueTimeout: 0, Grace: 10 * time.Second},
+		}
+		specs["comfyui"] = spec{23400, 10066}
+		t.Cleanup(func() { delete(specs, "comfyui") })
+
+		s := newSim(t, units)
+		s.foreign = 1357
+		s.used["comfyui"] = 10066
+		s.c.SetRunning(s.now, "comfyui", true)
+		s.c.SetLearnedPeak("comfyui", 15364)
+		s.used["stray"] = 25 // stopped, not parked, cannot be evicted
+
+		id := s.req("comfyui", config.Batch)
+		s.mustAdmitted(id, true)
+	})
+
+	t.Run("pinned unit slightly above its vram_mib", func(t *testing.T) {
+		// ollama pinned with vram_mib=600 holds 625 MiB; comfyui vram_mib=23400
+		// still fits in total(24564) - reserve(512) - 625 = 23427.
+		units := []UnitConfig{
+			{Name: "comfyui", VRAMMiB: 23400, QueueTimeout: 0, Grace: time.Minute},
+			{Name: "ollama", VRAMMiB: 600, Pin: true, QueueTimeout: 0, Grace: 10 * time.Second},
+		}
+		specs["comfyui"] = spec{23400, 10066}
+		t.Cleanup(func() { delete(specs, "comfyui") })
+
+		s := newSim(t, units)
+		s.foreign = 1357
+		s.used["comfyui"] = 10066
+		s.c.SetRunning(s.now, "comfyui", true)
+		s.used["ollama"] = 625
+		s.c.SetRunning(s.now, "ollama", true)
+
+		id := s.req("comfyui", config.Batch)
+		s.mustAdmitted(id, true)
+	})
+
+	t.Run("loaded unit exceeds capacity after foreign grew", func(t *testing.T) {
+		// comfyui already holds 22720 MiB while foreign grew to 1357
+		// (capacity=22695, headroom=-25, need=0). Must still wait for busy
+		// units, evict idle units, and admit once sole consumer.
+		units := []UnitConfig{
+			{Name: "comfyui", VRAMMiB: 23400, QueueTimeout: 0, Grace: time.Minute},
+			{Name: "kokoro", VRAMMiB: 1258, QueueTimeout: 0, Grace: 10 * time.Second},
+		}
+		c := NewCore(reserveMiB, units)
+		c.SetRunning(t0, "comfyui", true)
+		c.SetRunning(t0, "kokoro", true)
+		// 1. With busy kokoro: must NOT admit comfyui yet.
+		snap := VRAMSnapshot{TotalMiB: totalMiB, ForeignMiB: 1357, UsedMiB: map[string]int{"comfyui": 22720, "kokoro": 100}}
+		c.SetBusy(t0, "kokoro", true)
+		id, rej := c.Enqueue(t0, snap, Request{Service: "comfyui", Priority: config.Batch})
+		if rej != nil {
+			t.Fatalf("enqueue: %v", rej)
+		}
+		if ds := c.Evaluate(t0, snap); len(ds) != 0 {
+			t.Fatalf("while kokoro busy: decisions = %+v, want none", ds)
+		}
+		// 2. Once kokoro is idle past grace: must evict kokoro.
+		c.SetBusy(t0, "kokoro", false)
+		t1 := t0.Add(time.Minute)
+		ds := c.Evaluate(t1, snap)
+		if len(ds) != 1 || ds[0].Kind != DecideUnload || ds[0].Unit != "kokoro" {
+			t.Fatalf("with idle kokoro: decisions = %+v, want unload kokoro", ds)
+		}
+		// 3. After kokoro unloads: comfyui is sole unit and must be admitted.
+		snap.UsedMiB["kokoro"] = 0
+		c.UnloadDone(t1, "kokoro", nil)
+		ds = c.Evaluate(t1, snap)
+		if len(ds) != 1 || ds[0].Kind != DecideAdmit || ds[0].ID != id {
+			t.Fatalf("as sole unit: decisions = %+v, want admit %d", ds, id)
+		}
+	})
+
+	t.Run("departing model on pinned unit still blocks large unit", func(t *testing.T) {
+		// Safety guard: when pinned ollama transiently holds a departing model
+		// (14322 MiB), wan (23056 MiB) must wait rather than capping to 9 GB
+		// and being admitted prematurely.
+		units := []UnitConfig{
+			{Name: "wan", VRAMMiB: 23056, QueueTimeout: 0, Grace: time.Minute},
+			{Name: "ollama", VRAMMiB: 600, Pin: true, QueueTimeout: 0, Grace: 10 * time.Second},
+		}
+		s := newSim(t, units)
+		s.used["ollama"] = 450 + 13872
+		s.c.SetRunning(s.now, "ollama", true)
+
+		id := s.req("wan", config.Batch)
+		s.mustAdmitted(id, false)
+		if s.starting["wan"] {
+			t.Fatal("wan started while departing model still held VRAM on pinned ollama")
+		}
+		s.used["ollama"] = 450
+		s.eval()
+		s.settle()
+		s.mustAdmitted(id, true)
+	})
+}

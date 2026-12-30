@@ -614,6 +614,47 @@ func TestAttribute(t *testing.T) {
 	}
 }
 
+// gpusched-of5: a model started (added to expected) that never appeared in
+// /api/ps and was then unloaded must not stay in expected and siphon foreign
+// VRAM fluctuations onto its stopped unit.
+func TestUnloadClearsExpectedModel(t *testing.T) {
+	_, up := newFakeOllama(t, map[string]int{"qwen3:14b": 14400})
+	svc := ollamaConfig(t, up.URL).Services["ollama"]
+	var pollCalled int
+	tr, err := New(svc, Options{
+		ReleasePoll: 5 * time.Millisecond,
+		OnPoll:      func(Loaded) { pollCalled++ },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Baseline snapshot before the model starts (e.g. desktop/Sunshine foreign VRAM).
+	tr.Attribute(sched.VRAMSnapshot{TotalMiB: 24564, ForeignMiB: 1357, UsedMiB: map[string]int{}})
+
+	ctl := tr.Control("qwen3:14b")
+	if err := ctl.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	// Unload succeeds without the model ever appearing in /api/ps.
+	if err := ctl.Unload(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if pollCalled == 0 {
+		t.Fatal("OnPoll not called during unload")
+	}
+
+	// Foreign VRAM fluctuates upward by 25 MiB after the unload. The stopped
+	// model unit must stay at 0 MiB so it cannot steal foreign VRAM and
+	// deadlock a full-GPU service.
+	got := tr.Attribute(sched.VRAMSnapshot{TotalMiB: 24564, ForeignMiB: 1382, UsedMiB: map[string]int{}})
+	if got.UsedMiB["ollama/qwen3:14b"] != 0 {
+		t.Fatalf("unloaded model attributed %d MiB (want 0); snapshot = %+v", got.UsedMiB["ollama/qwen3:14b"], got)
+	}
+	if got.ForeignMiB != 1382 {
+		t.Fatalf("foreign = %d MiB, want 1382", got.ForeignMiB)
+	}
+}
+
 func TestMaxUnitsFallsBackToService(t *testing.T) {
 	_, up := newFakeOllama(t, map[string]int{})
 	svc := ollamaConfig(t, up.URL).Services["ollama"]

@@ -205,14 +205,52 @@ func (c *Core) peak(u *unitState, s VRAMSnapshot) int {
 
 // capPeak applies peak's caps to p (0 = unknown).
 func (c *Core) capPeak(u *unitState, p int, s VRAMSnapshot) int {
-	capa := c.capacity(s)
-	if pinned := c.pinnedUsed(u, s); u.cfg.VRAMMiB <= s.TotalMiB-c.reserveMiB-pinned {
-		capa -= pinned
-	}
+	capa := c.unitCapacity(u, s)
 	if p == 0 || (p > capa && capa > 0) {
 		return capa
 	}
 	return p
+}
+
+// unitCapacity is the GPU capacity that u can reach after every evictable unit
+// is unloaded: capacity less unfreeable stopped units, and less pinned units
+// when u is not never-fits. When actual pinned usage still leaves room for
+// u.cfg.VRAMMiB (e.g. a pinned server slightly above its configured floor), the
+// actual pinned usage is subtracted so u does not deadlock by the difference;
+// when actual pinned usage is transiently inflated by a departing model so that
+// u.cfg.VRAMMiB would not fit, only the capped pinnedUsed is subtracted so u
+// waits for that memory to be freed (gpusched-3rl, gpusched-of5).
+func (c *Core) unitCapacity(u *unitState, s VRAMSnapshot) int {
+	capa := c.capacity(s) - c.stoppedUsed(u, s)
+	if actual := c.actualPinnedUsed(u, s); u.cfg.VRAMMiB <= s.TotalMiB-c.reserveMiB-actual {
+		capa -= actual
+	} else if pinned := c.pinnedUsed(u, s); u.cfg.VRAMMiB <= s.TotalMiB-c.reserveMiB-pinned {
+		capa -= pinned
+	}
+	return capa
+}
+
+// stoppedUsed is VRAM attributed to non-pinned, stopped, non-parked units other
+// than u. Nothing can evict them, so they reduce the capacity available to u.
+func (c *Core) stoppedUsed(u *unitState, s VRAMSnapshot) int {
+	n := 0
+	for _, name := range c.order {
+		if o := c.units[name]; o != u && !o.cfg.Pin && o.phase == Stopped && !o.parked {
+			n += used(o, s)
+		}
+	}
+	return n
+}
+
+// actualPinnedUsed is the raw VRAM that pinned units other than u hold.
+func (c *Core) actualPinnedUsed(u *unitState, s VRAMSnapshot) int {
+	n := 0
+	for _, name := range c.order {
+		if o := c.units[name]; o != u && o.cfg.Pin {
+			n += used(o, s)
+		}
+	}
+	return n
 }
 
 func (u *unitState) busy(now time.Time) bool {
@@ -872,9 +910,20 @@ func (c *Core) tryHead(q *queued, u *unitState, now time.Time, s VRAMSnapshot) b
 	if u.phase == Unloading {
 		return false
 	}
-	need, room := c.need(u, q, now, s), c.headroom(now, s)
+	need, realRoom := c.need(u, q, now, s), c.headroom(now, s)
+	room := realRoom
+	if u.phase == Loaded && need == 0 {
+		// If foreign VRAM grew while u was already loaded so that u alone
+		// exceeds unitCapacity, headroom is negative solely by u's own excess.
+		// Discount that excess so u still evicts other idle units and waits
+		// for busy ones, but does not deadlock once it is the sole consumer
+		// (gpusched-of5).
+		if capa := c.unitCapacity(u, s); capa > 0 && used(u, s) > capa {
+			room += used(u, s) - capa
+		}
+	}
 	if need <= room {
-		c.admit(q, u, now, need, room)
+		c.admit(q, u, now, need, realRoom)
 		return true
 	}
 	// Memory already on its way back from unloads in progress.
@@ -921,13 +970,15 @@ func (c *Core) tryHead(q *queued, u *unitState, now time.Time, s VRAMSnapshot) b
 		if c.reserved(o, now, s) <= used(o, s) {
 			continue // ending its grace frees nothing; it may still be evicted
 		}
+		delta := c.reserved(o, now, s) - used(o, s)
 		c.out = append(c.out, Decision{Kind: DecideEndGrace, Unit: o.cfg.Name, For: u.cfg.Name,
-			NeedMiB: need, HeadroomMiB: room, UsedMiB: used(o, s)})
-		room += c.reserved(o, now, s) - used(o, s)
+			NeedMiB: need, HeadroomMiB: realRoom, UsedMiB: used(o, s)})
+		room += delta
+		realRoom += delta
 		o.lastEnd = time.Time{} // grace over: reserves used(o) from now on
 	}
 	if need <= room {
-		c.admit(q, u, now, need, room)
+		c.admit(q, u, now, need, realRoom)
 		return true
 	}
 	if need <= room+pending {
@@ -956,7 +1007,7 @@ func (c *Core) tryHead(q *queued, u *unitState, now time.Time, s VRAMSnapshot) b
 		o.phase = Unloading
 		o.lastEnd = time.Time{} // a failed unload leaves it idle, not back in grace
 		c.out = append(c.out, Decision{Kind: DecideUnload, Unit: o.cfg.Name, Reason: "evict",
-			For: u.cfg.Name, NeedMiB: need, HeadroomMiB: room, UsedMiB: used(o, s)})
+			For: u.cfg.Name, NeedMiB: need, HeadroomMiB: realRoom, UsedMiB: used(o, s)})
 	}
 	return false
 }
