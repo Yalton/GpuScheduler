@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"sort"
+	"strings"
 	"time"
 
 	"gpusched/internal/config"
@@ -319,13 +320,30 @@ func (c *Core) tryHead(q *queued, u *unitState, now time.Time, s VRAMSnapshot) b
 			grace = append(grace, o)
 			graceGain += c.reserved(o, now, s) - used(o, s)
 		}
-		// A unit that holds nothing frees nothing: leave it alone.
-		if g := c.evictGain(o, now, s); g > 0 && c.evictable(o, now, prio) {
+		g := c.evictGain(o, now, s)
+		// A unit that holds nothing frees nothing, unless it is a child model
+		// whose pinned parent server still holds runner VRAM (gpusched-2st).
+		if (g > 0 || c.hasParentVRAM(o, s)) && c.evictable(o, now, prio) {
 			cands = append(cands, o)
 			evictGain += g
 		}
 	}
-	if need > room+pending+graceGain+evictGain {
+	plan := c.parentEvictPlan(u, now, prio, s, cands)
+	if len(plan.evictBonus) < len(cands) {
+		filtered := cands[:0]
+		for _, o := range cands {
+			if c.evictGain(o, now, s) > 0 || plan.evictBonus[parentService(o.cfg.Name)] > 0 {
+				filtered = append(filtered, o)
+			}
+		}
+		cands = filtered
+	}
+	pending += plan.pendingBonus
+	if need <= room+pending {
+		q.clearStuck()
+		return false // wait for those unloads
+	}
+	if need > room+pending+graceGain+evictGain+plan.evictTotal {
 		// If nothing else can free memory or is running, and only steady-state
 		// unfreeable VRAM (residual on stopped non-parked units, or pinned
 		// usage above pinnedUsed) separates u from fitting, hold for
@@ -335,7 +353,7 @@ func (c *Core) tryHead(q *queued, u *unitState, now time.Time, s VRAMSnapshot) b
 		if pending > 0 || unfreeable <= 0 || unfreeable > MaxUnfreeableDiscount ||
 			c.hasActiveBlocker(u, now, prio, s) ||
 			c.neverFits(u, q.upgrade, q.light, q.peak, s) != nil ||
-			need > room+graceGain+evictGain+unfreeable {
+			need > room+graceGain+evictGain+plan.evictTotal+unfreeable {
 			q.clearStuck()
 			return false
 		}
@@ -382,7 +400,14 @@ func (c *Core) tryHead(q *queued, u *unitState, now time.Time, s VRAMSnapshot) b
 	// Units past their grace go first, then keep_loaded units, then units
 	// whose grace was just ended (someone may be between two requests), each
 	// least recently used first.
-	lru(cands)
+	if c.pickEvictions(u, now, s, need, room, realRoom, pending, cands, inGrace, plan) > 0 {
+		q.clearStuck()
+	}
+	return false
+}
+
+func (c *Core) pickEvictions(u *unitState, now time.Time, s VRAMSnapshot, need, room, realRoom, pending int, cands []*unitState, inGrace map[*unitState]bool, plan parentPlan) int {
+	sort.SliceStable(cands, func(i, j int) bool { return cands[i].lastUsed.Before(cands[j].lastUsed) })
 	rank := func(o *unitState) int {
 		switch {
 		case inGrace[o]:
@@ -395,11 +420,15 @@ func (c *Core) tryHead(q *queued, u *unitState, now time.Time, s VRAMSnapshot) b
 	sort.SliceStable(cands, func(i, j int) bool { return rank(cands[i]) < rank(cands[j]) })
 	gain, pick := 0, 0
 	for pick < len(cands) && need > room+pending+gain {
-		gain += c.evictGain(cands[pick], now, s)
+		o := cands[pick]
+		gain += c.evictGain(o, now, s)
+		if pName := parentService(o.cfg.Name); plan.candCount[pName] > 0 {
+			plan.candCount[pName]--
+			if plan.candCount[pName] == 0 {
+				gain += plan.evictBonus[pName]
+			}
+		}
 		pick++
-	}
-	if pick > 0 {
-		q.clearStuck()
 	}
 	for _, o := range cands[:pick] {
 		o.phase = Unloading
@@ -407,7 +436,81 @@ func (c *Core) tryHead(q *queued, u *unitState, now time.Time, s VRAMSnapshot) b
 		c.out = append(c.out, Decision{Kind: DecideUnload, Unit: o.cfg.Name, Reason: "evict",
 			For: u.cfg.Name, NeedMiB: need, HeadroomMiB: realRoom, UsedMiB: used(o, s)})
 	}
-	return false
+	return pick
+}
+
+func parentService(unit string) string {
+	svc, _, ok := strings.Cut(unit, "/")
+	if !ok {
+		return ""
+	}
+	return svc
+}
+
+func (c *Core) hasParentVRAM(o *unitState, s VRAMSnapshot) bool {
+	pName := parentService(o.cfg.Name)
+	if pName == "" {
+		return false
+	}
+	p := c.units[pName]
+	return p != nil && p.cfg.Pin && used(p, s) > 0
+}
+
+type parentPlan struct {
+	pendingBonus int
+	evictBonus   map[string]int
+	evictTotal   int
+	candCount    map[string]int
+}
+
+// parentEvictPlan accounts for runner VRAM sitting on a pinned multi-model
+// service unit (e.g. Ollama runner overhead beyond /api/ps size_vram). When
+// every non-stopped child model of that parent is either an eviction candidate
+// or already unloading, unloading them releases the parent's runner VRAM too
+// (gpusched-2st).
+func (c *Core) parentEvictPlan(u *unitState, now time.Time, prio config.Priority, s VRAMSnapshot, cands []*unitState) parentPlan {
+	plan := parentPlan{evictBonus: map[string]int{}, candCount: map[string]int{}}
+	candSet := make(map[*unitState]bool, len(cands))
+	for _, o := range cands {
+		candSet[o] = true
+	}
+	blocked := map[string]bool{}
+	candCount := map[string]int{}
+	unloadCount := map[string]int{}
+	for _, n := range c.order {
+		o := c.units[n]
+		pName := parentService(o.cfg.Name)
+		if pName == "" {
+			continue
+		}
+		p := c.units[pName]
+		if p == nil || !p.cfg.Pin || p == u || used(p, s) <= 0 || p.active() || (prio == config.Batch && p.busy(now)) {
+			continue
+		}
+		if candSet[o] {
+			candCount[pName]++
+		} else if o.phase == Unloading {
+			unloadCount[pName]++
+		} else if o.phase != Stopped || o.parked {
+			blocked[pName] = true
+		}
+	}
+	for _, n := range c.order {
+		p := c.units[n]
+		if !p.cfg.Pin || blocked[n] {
+			continue
+		}
+		switch {
+		case candCount[n] > 0:
+			v := used(p, s)
+			plan.evictBonus[n] = v
+			plan.evictTotal += v
+			plan.candCount[n] = candCount[n]
+		case unloadCount[n] > 0:
+			plan.pendingBonus += used(p, s)
+		}
+	}
+	return plan
 }
 
 // tryBackfill admits q ahead of a blocked head when (1) q fits now without
