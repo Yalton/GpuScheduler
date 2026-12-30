@@ -38,6 +38,13 @@ const NeverFitsHold = 5 * time.Second
 // Loaded before the hold expires.
 const UnfreeableHold = 6 * time.Second
 
+// MaxUnfreeableDiscount caps how much unfreeable excess tryHead will ever
+// discount after UnfreeableHold (matching app.releasedBelow's 1 GiB residual
+// ceiling). Larger unfreeable allocations (e.g. a slow departing Ollama model
+// or an externally started container that missed a reconcile tick) represent
+// real occupied VRAM and must keep blocking admission rather than risking OOM.
+const MaxUnfreeableDiscount = 1024
+
 // jobHistory is how many finished job durations the rolling mean covers.
 const jobHistory = 8
 
@@ -1000,7 +1007,8 @@ func (c *Core) tryHead(q *queued, u *unitState, now time.Time, s VRAMSnapshot) b
 		// UnfreeableHold before discounting it so transient departing models
 		// and the reconcile window are never bypassed (gpusched-of5).
 		unfreeable := c.unfreeableExcess(u, s)
-		if pending > 0 || unfreeable <= 0 || c.hasActiveBlocker(u, now, prio, s) ||
+		if pending > 0 || unfreeable <= 0 || unfreeable > MaxUnfreeableDiscount ||
+			c.hasActiveBlocker(u, now, prio, s) ||
 			c.neverFits(u, q.upgrade, q.light, q.peak, s) != nil ||
 			need > room+graceGain+evictGain+unfreeable {
 			q.clearStuck()
