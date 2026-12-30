@@ -1516,37 +1516,84 @@ func TestNoDeadlockWhenPeakExceedsCapacityAndNothingToEvict(t *testing.T) {
 	})
 
 	t.Run("unfreeable growth restarts hold", func(t *testing.T) {
-		// Head is already holding on 25 MiB residual when a stopped service
-		// allocates 18 GiB at t0+5s. The hold must restart from t0+5s so the
-		// new allocation still gets the full reconcile window.
+		// Head is already holding on 25 MiB residual when another small
+		// residual (200 MiB, within MaxUnfreeableDiscount) appears at t0+5s.
+		// The hold must restart from t0+5s.
 		units := []UnitConfig{
 			{Name: "comfyui", VRAMMiB: 23400, QueueTimeout: 0, Grace: time.Minute},
 			{Name: "stray", VRAMMiB: 2000, QueueTimeout: 0, Grace: 0},
-			{Name: "acestep", VRAMMiB: 18800, QueueTimeout: 0, Grace: 0},
+			{Name: "other", VRAMMiB: 2000, QueueTimeout: 0, Grace: 0},
 		}
 		c := NewCore(reserveMiB, units)
 		c.SetRunning(t0, "comfyui", true)
 		snap := VRAMSnapshot{TotalMiB: totalMiB, ForeignMiB: 1357, UsedMiB: map[string]int{"comfyui": 10066, "stray": 25}}
 
-		if _, rej := c.Enqueue(t0, snap, Request{Service: "comfyui", Priority: config.Batch}); rej != nil {
+		id, rej := c.Enqueue(t0, snap, Request{Service: "comfyui", Priority: config.Batch})
+		if rej != nil {
 			t.Fatalf("enqueue: %v", rej)
 		}
 		if ds := c.Evaluate(t0, snap); len(ds) != 0 {
 			t.Fatalf("at t0: decisions = %+v, want hold", ds)
 		}
-		// At t0+5s, acestep allocates 18 GiB externally while still Stopped.
 		tGrow := t0.Add(5 * time.Second)
-		snap.UsedMiB["acestep"] = 18000
+		snap.UsedMiB["other"] = 200
 		if ds := c.Evaluate(tGrow, snap); len(ds) != 0 {
 			t.Fatalf("at tGrow: decisions = %+v, want restarted hold", ds)
 		}
 		if wake := c.NextWake(tGrow); !wake.Equal(tGrow.Add(UnfreeableHold)) {
 			t.Fatalf("NextWake = %v, want +%v from tGrow", wake.Sub(tGrow), UnfreeableHold)
 		}
-		// Original t0 + UnfreeableHold must NOT admit into the new 18 GiB allocation.
 		if ds := c.Evaluate(t0.Add(UnfreeableHold), snap); len(ds) != 0 {
 			t.Fatalf("at original hold expiry: decisions = %+v, want still holding", ds)
 		}
+		ds := c.Evaluate(tGrow.Add(UnfreeableHold), snap)
+		if len(ds) != 1 || ds[0].Kind != DecideAdmit || ds[0].ID != id {
+			t.Fatalf("after restarted hold: decisions = %+v, want admit %d", ds, id)
+		}
+	})
+
+	t.Run("large unfreeable memory never discounted past hold", func(t *testing.T) {
+		// Unfreeable allocations above MaxUnfreeableDiscount (1024 MiB) are
+		// real occupied VRAM, not residual drift: they must still block even
+		// well past UnfreeableHold (e.g. a slow departing Ollama model or an
+		// externally started container that missed a reconcile tick).
+		t.Run("slow departing ollama model 14322 MiB", func(t *testing.T) {
+			units := []UnitConfig{
+				{Name: "ollama/dyn:latest", VRAMMiB: 0, QueueTimeout: 0, Grace: 10 * time.Second},
+				{Name: "ollama", VRAMMiB: 600, Pin: true, QueueTimeout: 0, Grace: 10 * time.Second},
+			}
+			c := NewCore(reserveMiB, units)
+			c.SetRunning(t0, "ollama", true)
+			c.SetLearnedPeak("ollama/dyn:latest", 19000)
+			snap := VRAMSnapshot{TotalMiB: totalMiB, ForeignMiB: foreignMiB, UsedMiB: map[string]int{"ollama": 450 + 13872}}
+
+			if _, rej := c.Enqueue(t0, snap, Request{Service: "ollama/dyn:latest", Priority: config.Batch}); rej != nil {
+				t.Fatalf("enqueue: %v", rej)
+			}
+			for _, dt := range []time.Duration{0, UnfreeableHold, 10 * time.Second, time.Minute} {
+				if ds := c.Evaluate(t0.Add(dt), snap); len(ds) != 0 {
+					t.Fatalf("at +%v: decisions = %+v, want still blocked", dt, ds)
+				}
+			}
+		})
+
+		t.Run("externally started stopped container 18000 MiB", func(t *testing.T) {
+			units := []UnitConfig{
+				{Name: "comfyui", VRAMMiB: 23400, QueueTimeout: 0, Grace: time.Minute},
+				{Name: "acestep", VRAMMiB: 18800, QueueTimeout: 0, Grace: 0},
+			}
+			c := NewCore(reserveMiB, units)
+			snap := VRAMSnapshot{TotalMiB: totalMiB, ForeignMiB: foreignMiB, UsedMiB: map[string]int{"acestep": 18000}}
+
+			if _, rej := c.Enqueue(t0, snap, Request{Service: "comfyui", Priority: config.Batch}); rej != nil {
+				t.Fatalf("enqueue: %v", rej)
+			}
+			for _, dt := range []time.Duration{0, UnfreeableHold, 10 * time.Second, time.Minute} {
+				if ds := c.Evaluate(t0.Add(dt), snap); len(ds) != 0 {
+					t.Fatalf("at +%v: decisions = %+v, want still blocked", dt, ds)
+				}
+			}
+		})
 	})
 
 	t.Run("permanent pinned excess above vram_mib evicts idle then admits", func(t *testing.T) {
