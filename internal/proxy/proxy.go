@@ -63,6 +63,13 @@ type DialFailer interface {
 	SetRunning(unit string, running bool)
 }
 
+// StoppedChecker is optionally implemented by a Scheduler (*sched.Broker) so
+// the proxy can answer configured when_stopped background polls directly
+// without cold-starting a stopped unit (gpusched-7x0).
+type StoppedChecker interface {
+	Stopped(unit string) bool
+}
+
 type dialRetryKey struct{}
 
 type dialRetryState struct {
@@ -128,6 +135,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		Service:  h.svc.Name,
 		Priority: h.svc.Priority,
 		Upgrade:  isUpgrade(r),
+	}
+	if !req.Upgrade && h.serveWhenStopped(w, r) {
+		return
 	}
 	if strings.EqualFold(r.Header.Get(HeaderPriority), string(config.Batch)) {
 		req.Priority = config.Batch
@@ -275,6 +285,35 @@ func (h *Handler) light(r *http.Request) bool {
 		if m.Match(r.Method, r.URL.Path) {
 			return true
 		}
+	}
+	return false
+}
+
+// serveWhenStopped serves a configured synthetic reply for a background poll
+// when the unit is stopped (not running, starting, or parked), avoiding a cold
+// start (gpusched-7x0).
+func (h *Handler) serveWhenStopped(w http.ResponseWriter, r *http.Request) bool {
+	if len(h.svc.WhenStopped) == 0 {
+		return false
+	}
+	sc, ok := h.sched.(StoppedChecker)
+	if !ok || !sc.Stopped(h.svc.Name) {
+		return false
+	}
+	for _, sr := range h.svc.WhenStopped {
+		if !sr.Match(r.Method, r.URL.Path) {
+			continue
+		}
+		h.log.Debug("when_stopped synthetic reply", "path", r.URL.Path, "status", sr.Status)
+		if sr.ContentType != "" {
+			w.Header().Set("Content-Type", sr.ContentType)
+		}
+		w.Header().Set(HeaderWaitMs, "0")
+		w.WriteHeader(sr.Status)
+		if r.Method != http.MethodHead && sr.Body != "" {
+			_, _ = io.WriteString(w, sr.Body)
+		}
+		return true
 	}
 	return false
 }

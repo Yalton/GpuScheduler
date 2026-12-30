@@ -265,6 +265,10 @@ services:
       probe: { path: /queue, expr: '(.queue_running + .queue_pending) | length > 0' }
       grace: 60s
     # passthrough: default GET and HEAD (/history, /queue, /view, /system_stats).
+    # Background browser tabs polling /queue on a stopped ComfyUI get an empty
+    # queue response instead of cold-starting the container (gpusched-7x0).
+    when_stopped:
+      - { method: GET, path: /queue, body: '{"queue_running":[],"queue_pending":[]}' }
     unload:
       # Drops it to about 526 MiB (the CUDA context) without a restart. The
       # unit is then "parked": the container keeps running until
@@ -313,15 +317,10 @@ services:
     idle_stop_after: 15m
     # /healthz, /v1/info and /v1/unload hold no model: with idle_mib, only a
     # job reserves the full peak, so a health check on a stopped unit starts
-    # the container without clearing the GPU. profiles needs a key and a rule;
-    # the multipart body is not JSON, so every job gets the unit's own peak and
-    # the placeholder rule never matches.
+    # the container without clearing the GPU (gpusched-7x0).
     profiles:
       jobs: [{ method: POST, path: /v1/image-to-3d }]
       idle_mib: 600
-      key: 'json:.never_set'
-      rules:
-        - { name: unused, vram_mib: 1, within: [never-a-model-file] }
     passthrough: [{ method: GET }]
     unload: [stop]
 

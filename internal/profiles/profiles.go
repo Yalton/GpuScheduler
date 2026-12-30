@@ -38,21 +38,25 @@ type rule struct {
 	within map[string]bool
 }
 
-// New compiles p.
+// New compiles p. When p has only idle_mib + jobs (no rules), Key may be empty
+// and every job request gets the service's own peak (gpusched-7x0).
 func New(p *config.Profiles) (*Matcher, error) {
-	expr, ok := strings.CutPrefix(p.Key, "json:")
-	if !ok {
-		return nil, fmt.Errorf("profiles.key %q: want json:<expression>", p.Key)
+	m := &Matcher{jobs: p.Jobs, idle: p.IdleMiB, limit: MaxBodyBytes}
+	if p.Key != "" || len(p.Rules) > 0 {
+		expr, ok := strings.CutPrefix(p.Key, "json:")
+		if !ok {
+			return nil, fmt.Errorf("profiles.key %q: want json:<expression>", p.Key)
+		}
+		q, err := gojq.Parse(expr)
+		if err != nil {
+			return nil, fmt.Errorf("profiles.key %q: %w", p.Key, err)
+		}
+		code, err := gojq.Compile(q)
+		if err != nil {
+			return nil, fmt.Errorf("profiles.key %q: %w", p.Key, err)
+		}
+		m.code = code
 	}
-	q, err := gojq.Parse(expr)
-	if err != nil {
-		return nil, fmt.Errorf("profiles.key %q: %w", p.Key, err)
-	}
-	code, err := gojq.Compile(q)
-	if err != nil {
-		return nil, fmt.Errorf("profiles.key %q: %w", p.Key, err)
-	}
-	m := &Matcher{code: code, jobs: p.Jobs, idle: p.IdleMiB, limit: MaxBodyBytes}
 	for _, r := range p.Rules {
 		w := map[string]bool{}
 		for _, f := range r.Within {
@@ -72,7 +76,7 @@ func (m *Matcher) Peak(r *http.Request, light bool) (peak int, name string) {
 	if m.idle > 0 && (light || !m.isJob(r)) {
 		return m.idle, "idle"
 	}
-	if light {
+	if light || m.code == nil || len(m.rules) == 0 {
 		return 0, ""
 	}
 	return m.Match(r)
@@ -91,7 +95,7 @@ func (m *Matcher) isJob(r *http.Request) bool {
 // service's own peak. r.Body is always left readable from the start, so the
 // upstream receives it unchanged.
 func (m *Matcher) Match(r *http.Request) (peak int, name string) {
-	if r.Body == nil || r.Body == http.NoBody {
+	if m.code == nil || len(m.rules) == 0 || r.Body == nil || r.Body == http.NoBody {
 		return 0, ""
 	}
 	buf, err := io.ReadAll(io.LimitReader(r.Body, m.limit+1))

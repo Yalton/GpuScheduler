@@ -241,6 +241,14 @@ func (b *Broker) HasUnit(name string) bool {
 	return b.core.HasUnit(name)
 }
 
+// Stopped reports whether unit is stopped and not parked (its process is not
+// running).
+func (b *Broker) Stopped(unit string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.core.Stopped(unit)
+}
+
 // Unload unloads a unit by hand (admin API) and waits until the unload has
 // finished. It fails with ErrUnknownUnit, ErrBusy or ErrNotLoaded (starting),
 // returns nil at once for a stopped unit that is not parked, and joins an unload already in
