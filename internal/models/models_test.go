@@ -620,38 +620,68 @@ func TestAttribute(t *testing.T) {
 func TestUnloadClearsExpectedModel(t *testing.T) {
 	_, up := newFakeOllama(t, map[string]int{"qwen3:14b": 14400})
 	svc := ollamaConfig(t, up.URL).Services["ollama"]
-	var pollCalled int
-	tr, err := New(svc, Options{
+	var (
+		mu          sync.Mutex
+		currentSnap = sched.VRAMSnapshot{TotalMiB: 24564, ForeignMiB: 1357, UsedMiB: map[string]int{}}
+		pollSnaps   []sched.VRAMSnapshot
+		tr          *Tracker
+	)
+	var err error
+	tr, err = New(svc, Options{
 		ReleasePoll: 5 * time.Millisecond,
-		OnPoll:      func(Loaded) { pollCalled++ },
+		OnPoll: func(Loaded) {
+			mu.Lock()
+			s := currentSnap
+			mu.Unlock()
+			got := tr.Attribute(s)
+			mu.Lock()
+			pollSnaps = append(pollSnaps, got)
+			mu.Unlock()
+		},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	// Baseline snapshot before the model starts (e.g. desktop/Sunshine foreign VRAM).
-	tr.Attribute(sched.VRAMSnapshot{TotalMiB: 24564, ForeignMiB: 1357, UsedMiB: map[string]int{}})
+	tr.Attribute(currentSnap)
 
 	ctl := tr.Control("qwen3:14b")
 	if err := ctl.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	// Unload succeeds without the model ever appearing in /api/ps.
+
+	// Foreign VRAM fluctuates upward by 25 MiB before the unload happens.
+	mu.Lock()
+	currentSnap = sched.VRAMSnapshot{TotalMiB: 24564, ForeignMiB: 1382, UsedMiB: map[string]int{}}
+	mu.Unlock()
+	if before := tr.Attribute(currentSnap); before.UsedMiB["ollama/qwen3:14b"] != 25 {
+		t.Fatalf("before unload: model attributed %d MiB, want 25", before.UsedMiB["ollama/qwen3:14b"])
+	}
+
+	// Unload succeeds without the model ever appearing in /api/ps. gone->Poll
+	// fires OnPoll once while expected is still set; unloaded() clears expected
+	// and fires OnPoll again so VRAMView immediately drops the phantom 25 MiB.
 	if err := ctl.Unload(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if pollCalled == 0 {
-		t.Fatal("OnPoll not called during unload")
+	mu.Lock()
+	snaps := slices.Clone(pollSnaps)
+	mu.Unlock()
+	if len(snaps) < 2 {
+		t.Fatalf("OnPoll called %d times, want >= 2 (gone poll + unloaded refresh)", len(snaps))
+	}
+	last := snaps[len(snaps)-1]
+	if last.UsedMiB["ollama/qwen3:14b"] != 0 || last.ForeignMiB != 1382 {
+		t.Fatalf("last OnPoll snapshot = %+v, want model 0 MiB and foreign 1382 MiB", last)
 	}
 
-	// Foreign VRAM fluctuates upward by 25 MiB after the unload. The stopped
-	// model unit must stay at 0 MiB so it cannot steal foreign VRAM and
-	// deadlock a full-GPU service.
-	got := tr.Attribute(sched.VRAMSnapshot{TotalMiB: 24564, ForeignMiB: 1382, UsedMiB: map[string]int{}})
+	// Further foreign VRAM growth after unload must also stay off the stopped unit.
+	got := tr.Attribute(sched.VRAMSnapshot{TotalMiB: 24564, ForeignMiB: 1410, UsedMiB: map[string]int{}})
 	if got.UsedMiB["ollama/qwen3:14b"] != 0 {
 		t.Fatalf("unloaded model attributed %d MiB (want 0); snapshot = %+v", got.UsedMiB["ollama/qwen3:14b"], got)
 	}
-	if got.ForeignMiB != 1382 {
-		t.Fatalf("foreign = %d MiB, want 1382", got.ForeignMiB)
+	if got.ForeignMiB != 1410 {
+		t.Fatalf("foreign = %d MiB, want 1410", got.ForeignMiB)
 	}
 }
 
