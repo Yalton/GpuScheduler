@@ -1,0 +1,105 @@
+# arc architecture registry. Schema: SPEC.md, "Registry schema"; optional
+# keys (non_goals, boundaries, flags, removals, modules, checks) go here too.
+# Add a concept with 'arc concept add'; after a hand edit run 'arc validate'.
+version: 1
+
+system:
+  name: "GpuScheduler"
+  summary: |
+    Setup-agnostic VRAM-aware reverse proxy for sharing a single GPU across
+    on-demand inference services and web UIs (Whisper, Parakeet, ComfyUI,
+    Ollama, TTS, music and 3D generators). It starts a service only when its
+    VRAM peak fits, evicts idle services least-recently-used first, queues
+    requests with interactive-before-batch fairness and backfill, and learns
+    per-service VRAM peaks from NVML without ever interrupting a running job.
+
+# Tests, docs, lockfiles, build manifests and tool metadata are ignored by
+# default; list any other files placement checks should skip under ignore.
+ignore_defaults: true
+ignore:
+  - ".cursor/**"
+  - ".dockerignore"
+  - "renovate.json"
+
+concepts:
+  - id: "server"
+    name: "CLI, HTTP Proxy, Admin API and App Wiring"
+    kind: entrypoint
+    summary: |
+      CLI entrypoint (cmd/gpusched), application composition root
+      (internal/app), per-service HTTP/WebSocket reverse proxy with
+      passthrough and client-cancel handling (internal/proxy), per-workflow
+      request-body profile matcher (internal/profiles), and the admin HTTP API
+      serving GET /status, GET /metrics, POST /services/{name}/start and
+      POST /services/{name}/unload (internal/admin).
+    reason: "Process wiring and the external HTTP/WebSocket listeners form one entry layer over the scheduling and GPU runtime packages."
+    paths: ["cmd/gpusched/**", "internal/app/**", "internal/proxy/**", "internal/admin/**", "internal/profiles/**"]
+
+  - id: "scheduler"
+    name: "VRAM Scheduler, Learner and Model Tracking"
+    summary: |
+      Pure scheduling core and blocking broker (internal/sched) handling
+      admission, LRU eviction, interactive/batch queueing, backfill, keep_loaded
+      reloads and parking; rolling per-job VRAM peak learning and state file
+      persistence (internal/learn); and multi-model tracking for Ollama-style
+      servers via /api/ps, /api/tags and /api/show (internal/models).
+    reason: "Scheduling decisions, learned peaks and per-model unit tracking share the same VRAM accounting model and state transitions."
+    paths: ["internal/sched/**", "internal/learn/**", "internal/models/**"]
+
+  - id: "gpu-runtime"
+    name: "GPU Sampler, Attribution and Service Lifecycle"
+    summary: |
+      Host GPU and service runtime adapters: NVML/fake GPU sampler and /proc
+      process-tree lookup (internal/gpu), PID-to-service cgroup/container/unit
+      VRAM attribution (internal/attrib), docker/compose/systemd/command/none
+      lifecycle drivers and warm-up exec (internal/lifecycle), and external
+      busy.probe polling (internal/busy).
+    reason: "Isolates NVML, Docker socket, systemd, /proc and upstream probe I/O behind narrow interfaces."
+    paths: ["internal/gpu/**", "internal/attrib/**", "internal/lifecycle/**", "internal/busy/**"]
+    env: [DOCKER_HOST]
+
+  - id: "config"
+    name: "Configuration Schema and Validation"
+    summary: |
+      YAML configuration schema, duration parsing, defaults, service/model/
+      profile/keep_loaded definitions, and strict startup validation shared
+      across every package.
+    reason: "Single source of truth for config types and validation rules."
+    paths: ["internal/config/**"]
+
+  - id: "deploy"
+    name: "Deployment Configs and Scripts"
+    kind: deploy
+    summary: |
+      Host deployment compose/config/firewall/smoke/rollback files, generic
+      quickstart examples, and the Jenkins deploy script.
+    reason: "Operational deployment assets are separate from the Go binary."
+    paths: ["deploy/**", "examples/**", "scripts/*"]
+
+  - id: "vram-logger"
+    name: "Temporary GPU VRAM Logger"
+    kind: deploy
+    summary: |
+      Temporary systemd timer, logging script, and Ansible playbook for
+      collecting per-process nvidia-smi VRAM traces (investigation gpusched-0nc).
+    reason: "Temporary measurement tooling scheduled for removal or graduation once gpusched-0nc concludes."
+    paths: ["mlbox/**"]
+
+# Anything merged switched off or as a trial has an end date; 'arc gate' fails after it.
+flags:
+  - name: gpu-vram-log
+    concept: vram-logger
+    purpose: Temporary per-process VRAM logger timer (investigation gpusched-0nc deferred since 2026-10-19; review or remove by expiry).
+    expires: 2027-01-12
+    bead: gpusched-0nc
+
+limits:
+  file_lines: 1000
+  function_lines: 150
+
+# true when the repository tracks work in beads.
+beads: true
+
+# The gate's leaks check: agents/GpuScheduler is public (mirrored to GitHub).
+leaks:
+  visibility: public

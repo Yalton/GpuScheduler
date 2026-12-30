@@ -3,6 +3,7 @@
     "web-service",
     "infrastructure"
   ],
+  "verify_command": "go vet ./... && go test -race ./...",
   "git_authority": {
     "commit": "agent",
     "push_branch": "agent",

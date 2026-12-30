@@ -77,7 +77,7 @@ model {
     }
 
     admin = component 'Admin HTTP API' {
-      description 'Serves /status, /metrics, and manual POST /services/{name}/start and /unload endpoints on the admin listener.'
+      description 'Serves /status, /metrics, and manual POST /services/{name}/start and POST /services/{name}/unload endpoints on the admin listener.'
       metadata {
         source 'internal/admin'
         entry 'internal/admin/admin.go:New'
