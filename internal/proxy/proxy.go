@@ -5,15 +5,18 @@ package proxy
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"strconv"
 	"strings"
+	"time"
 
 	"gpusched/internal/config"
 	"gpusched/internal/sched"
@@ -50,6 +53,21 @@ type ModelLookup interface {
 // the start. 0 means the service's peak.
 type ProfileMatcher interface {
 	Peak(r *http.Request, light bool) (peak int, name string)
+}
+
+// DialFailer is optionally implemented by a Scheduler (*sched.Broker) so the
+// proxy can mark a unit stopped when dialing its upstream fails (for example,
+// after the container was stopped or recreated outside gpusched) and retry the
+// start once within the same request instead of returning 502 (gpusched-70p).
+type DialFailer interface {
+	SetRunning(unit string, running bool)
+}
+
+type dialRetryKey struct{}
+
+type dialRetryState struct {
+	canRetry bool
+	dialErr  error
 }
 
 // Option configures a Handler.
@@ -92,6 +110,10 @@ func New(svc *config.Service, s sched.Scheduler, log *slog.Logger, opts ...Optio
 				// The client went away (gpusched-89e): not an upstream failure,
 				// and nobody is left to read an error body.
 				log.Debug("client gone", "path", r.URL.Path, "err", err)
+				return
+			}
+			if rs, _ := r.Context().Value(dialRetryKey{}).(*dialRetryState); rs != nil && rs.canRetry && isDialError(err) {
+				rs.dialErr = err
 				return
 			}
 			log.Warn("upstream error", "path", r.URL.Path, "err", err)
@@ -139,22 +161,36 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	t, err := h.sched.Admit(r.Context(), req)
 	if err != nil {
-		var rej *sched.Rejection
-		switch {
-		case errors.As(err, &rej):
-			h.log.Info("rejected", "path", r.URL.Path, "status", rej.Status, "reason", rej.Reason)
-			if rej.RetryAfter > 0 {
-				w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(rej.RetryAfter.Seconds()))))
-			}
-			writeError(w, rej.Status, rej.Reason)
-		case r.Context().Err() != nil:
-			// The client went away while waiting; nobody is left to answer.
-		default:
-			h.log.Error("admission failed", "path", r.URL.Path, "err", err)
-			writeError(w, http.StatusInternalServerError, err.Error())
-		}
+		h.writeAdmissionError(w, r, err)
 		return
 	}
+	df, hasDF := h.sched.(DialFailer)
+	canRetry := hasDF && h.svc.Lifecycle.Driver != "none" && req.Model == "" && canRewindBody(r)
+	rs := &dialRetryState{canRetry: canRetry}
+
+	waited := h.serveOnce(w, r.WithContext(context.WithValue(r.Context(), dialRetryKey{}, rs)), req, t, 0)
+	if rs.dialErr == nil {
+		return
+	}
+
+	// Upstream refused the connection or failed DNS lookup while gpusched
+	// believed the unit was running: mark stopped and retry start once.
+	h.log.Warn("upstream dial failed; marking stopped and retrying start", "path", r.URL.Path, "err", rs.dialErr)
+	df.SetRunning(h.svc.Name, false)
+	if err := rewindBody(r); err != nil {
+		h.log.Warn("upstream error", "path", r.URL.Path, "err", rs.dialErr)
+		writeError(w, http.StatusBadGateway, "upstream: "+rs.dialErr.Error())
+		return
+	}
+	t2, err := h.sched.Admit(r.Context(), req)
+	if err != nil {
+		h.writeAdmissionError(w, r, err)
+		return
+	}
+	h.serveOnce(w, r, req, t2, waited)
+}
+
+func (h *Handler) serveOnce(w http.ResponseWriter, r *http.Request, req sched.Request, t sched.Ticket, priorWait time.Duration) time.Duration {
 	// An upgraded connection only needed the service running; it does not
 	// keep the service busy (design section 4).
 	if req.Upgrade {
@@ -162,8 +198,48 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	} else {
 		defer t.Release()
 	}
-	w.Header().Set(HeaderWaitMs, strconv.FormatInt(t.Waited.Milliseconds(), 10))
+	totalWait := priorWait + t.Waited
+	w.Header().Set(HeaderWaitMs, strconv.FormatInt(totalWait.Milliseconds(), 10))
 	h.rp.ServeHTTP(w, r)
+	return totalWait
+}
+
+func (h *Handler) writeAdmissionError(w http.ResponseWriter, r *http.Request, err error) {
+	var rej *sched.Rejection
+	switch {
+	case errors.As(err, &rej):
+		h.log.Info("rejected", "path", r.URL.Path, "status", rej.Status, "reason", rej.Reason)
+		if rej.RetryAfter > 0 {
+			w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(rej.RetryAfter.Seconds()))))
+		}
+		writeError(w, rej.Status, rej.Reason)
+	case r.Context().Err() != nil:
+		// The client went away while waiting; nobody is left to answer.
+	default:
+		h.log.Error("admission failed", "path", r.URL.Path, "err", err)
+		writeError(w, http.StatusInternalServerError, err.Error())
+	}
+}
+
+func isDialError(err error) bool {
+	var opErr *net.OpError
+	return errors.As(err, &opErr) && opErr.Op == "dial"
+}
+
+func canRewindBody(r *http.Request) bool {
+	return r.Body == nil || r.Body == http.NoBody || r.GetBody != nil
+}
+
+func rewindBody(r *http.Request) error {
+	if r.Body == nil || r.Body == http.NoBody {
+		return nil
+	}
+	rc, err := r.GetBody()
+	if err != nil {
+		return err
+	}
+	r.Body = rc
+	return nil
 }
 
 // holdBody reads r's body into memory and leaves it readable from the start.
@@ -188,6 +264,7 @@ func holdBody(r *http.Request) error {
 	}
 	r.Body.Close()
 	r.Body = io.NopCloser(bytes.NewReader(buf))
+	r.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(buf)), nil }
 	return nil
 }
 
