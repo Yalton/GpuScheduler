@@ -125,3 +125,18 @@ bd prime                # Refresh Beads context
 
 **Architecture in one line:** issues live in a local Dolt DB; sync uses `refs/dolt/data` on your git remote; `.beads/issues.jsonl` is a passive export. See https://github.com/gastownhall/beads/blob/main/docs/core-concepts/sync-concepts.md for details and anti-patterns.
 <!-- END BEADS CODEX SETUP -->
+
+<!-- arc:begin -->
+## Architecture (arc)
+
+The architecture registry is `.arch/registry.yaml`; `ARCHITECTURE.md` has the rendered view.
+
+- Before feature work, run `arc brief <paths>` (or `arc brief` for everything) and follow the owning concept's rules.
+- Extend the concept that owns the code; do not build a parallel version of something that exists.
+- Before adding a new file, package or concept, run `arc find <what you need>` and extend what exists.
+- New concepts, tables, env vars and flags need a registry entry with a reason in the same change.
+- Replacing something means deleting the old code in the same change, or adding a `removals` entry.
+- Before creating files in a new directory, run `arc place <path>`; unowned files fail `arc gate`.
+- After editing the registry, run `arc render` and `arc validate`.
+- When filing a bead, include `Replaces / removes:`, `Concepts touched:` (registry concept ids, comma-separated) and `Closest existing thing:` lines; `arc triage` checks them.
+<!-- arc:end -->

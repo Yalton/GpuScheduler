@@ -1,0 +1,29 @@
+# Architecture gate (adapted from 'arc init --ci gitea' with explicit timeout).
+name: arc
+on:
+  pull_request:
+    # labeled/unlabeled rerun the gate when a maintainer adds or removes
+    # arch-approved, which approves structural registry changes.
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+
+jobs:
+  gate:
+    runs-on: gate
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # arc gate --base needs the base branch history
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
+      - name: Install arc
+        run: go install github.com/Yalton/arc/cmd/arc@v0.3.13
+      - name: arc gate (pull request)
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          ARC_APPROVED: ${{ contains(github.event.pull_request.labels.*.name, 'arch-approved') && '1' || '0' }}
+          # The owner's personal names for the leaks check; never committed.
+          NO_LEAKS_NAMES: ${{ secrets.NO_LEAKS_NAMES }}
+        run: arc gate --base "origin/$BASE_REF"

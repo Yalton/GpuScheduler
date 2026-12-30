@@ -436,93 +436,105 @@ func (c *Config) validate() error {
 				fail("%s.unload[%d]: %v", at, i, err)
 			}
 		}
-		if m := s.Models; m != nil {
-			if !strings.HasPrefix(m.Key, "json:") {
-				fail("%s.models.key: %q: want json:<path>, e.g. json:.model", at, m.Key)
-			}
-			if m.Unload.HTTP == nil {
-				fail("%s.models.unload: an http action is required", at)
-			} else if err := m.Unload.validate(""); err != nil {
-				fail("%s.models.unload: %v", at, err)
-			}
-			if m.Tags != "" && !strings.HasPrefix(m.Tags, "/") {
-				fail("%s.models.tags: must start with /", at)
-			}
-			if m.Show != "" && !strings.HasPrefix(m.Show, "/") {
-				fail("%s.models.show: must start with /", at)
-			}
-			if m.Show != "" && m.Tags == "" {
-				fail("%s.models.show: needs models.tags (the file size)", at)
-			}
-			if m.ContextLength < 0 {
-				fail("%s.models.context_length: must not be negative", at)
-			}
-			switch m.KVCacheType {
-			case "", "f16", "q8_0", "q4_0":
-			default:
-				fail("%s.models.kv_cache_type: %q: want f16, q8_0 or q4_0", at, m.KVCacheType)
-			}
-			if m.Loaded != nil {
-				if err := m.Loaded.Probe.validate(); err != nil {
-					fail("%s.models.loaded.probe: %v", at, err)
-				}
-				if m.Loaded.Probe.Timeout != nil {
-					fail("%s.models.loaded.probe.timeout: not supported (only busy.probe has a timeout)", at)
-				}
-			}
-			for model, mib := range m.VRAMMiB {
-				if mib < 0 {
-					fail("%s.models.vram_mib[%q]: must not be negative", at, model)
-				}
-			}
-		}
-		if p := s.Profiles; p != nil {
-			if s.Models != nil {
-				fail("%s.profiles: not supported together with models", at)
-			}
-			if expr, ok := strings.CutPrefix(p.Key, "json:"); !ok {
-				fail("%s.profiles.key: %q: want json:<expression>", at, p.Key)
-			} else if _, err := gojq.Parse(expr); err != nil {
-				fail("%s.profiles.key: %v", at, err)
-			}
-			if len(p.Rules) == 0 {
-				fail("%s.profiles.rules: at least one rule is required", at)
-			}
-			if p.IdleMiB < 0 {
-				fail("%s.profiles.idle_mib: must not be negative", at)
-			}
-			if p.IdleMiB > 0 && len(p.Jobs) == 0 {
-				fail("%s.profiles.idle_mib: needs profiles.jobs (which requests are jobs)", at)
-			}
-			for i := range p.Jobs {
-				m := &p.Jobs[i]
-				m.Method = strings.ToUpper(m.Method)
-				switch {
-				case m.Method == "" && m.Path == "":
-					fail("%s.profiles.jobs[%d]: needs method, path or both", at, i)
-				case m.Path != "" && !strings.HasPrefix(m.Path, "/"):
-					fail("%s.profiles.jobs[%d].path: must start with /", at, i)
-				}
-			}
-			names := map[string]bool{}
-			for i, r := range p.Rules {
-				switch {
-				case r.Name == "":
-					fail("%s.profiles.rules[%d].name: required", at, i)
-				case names[r.Name]:
-					fail("%s.profiles.rules[%d].name: %q used twice", at, i, r.Name)
-				}
-				names[r.Name] = true
-				if r.VRAMMiB <= 0 {
-					fail("%s.profiles.rules[%d].vram_mib: must be positive", at, i)
-				}
-				if len(r.Within) == 0 {
-					fail("%s.profiles.rules[%d].within: at least one file is required", at, i)
-				}
-			}
-		}
+		s.validateModels(at, fail)
+		s.validateProfiles(at, fail)
 	}
 	return errors.Join(errs...)
+}
+
+func (s *Service) validateModels(at string, fail func(string, ...any)) {
+	m := s.Models
+	if m == nil {
+		return
+	}
+	if !strings.HasPrefix(m.Key, "json:") {
+		fail("%s.models.key: %q: want json:<path>, e.g. json:.model", at, m.Key)
+	}
+	if m.Unload.HTTP == nil {
+		fail("%s.models.unload: an http action is required", at)
+	} else if err := m.Unload.validate(""); err != nil {
+		fail("%s.models.unload: %v", at, err)
+	}
+	if m.Tags != "" && !strings.HasPrefix(m.Tags, "/") {
+		fail("%s.models.tags: must start with /", at)
+	}
+	if m.Show != "" && !strings.HasPrefix(m.Show, "/") {
+		fail("%s.models.show: must start with /", at)
+	}
+	if m.Show != "" && m.Tags == "" {
+		fail("%s.models.show: needs models.tags (the file size)", at)
+	}
+	if m.ContextLength < 0 {
+		fail("%s.models.context_length: must not be negative", at)
+	}
+	switch m.KVCacheType {
+	case "", "f16", "q8_0", "q4_0":
+	default:
+		fail("%s.models.kv_cache_type: %q: want f16, q8_0 or q4_0", at, m.KVCacheType)
+	}
+	if m.Loaded != nil {
+		if err := m.Loaded.Probe.validate(); err != nil {
+			fail("%s.models.loaded.probe: %v", at, err)
+		}
+		if m.Loaded.Probe.Timeout != nil {
+			fail("%s.models.loaded.probe.timeout: not supported (only busy.probe has a timeout)", at)
+		}
+	}
+	for model, mib := range m.VRAMMiB {
+		if mib < 0 {
+			fail("%s.models.vram_mib[%q]: must not be negative", at, model)
+		}
+	}
+}
+
+func (s *Service) validateProfiles(at string, fail func(string, ...any)) {
+	p := s.Profiles
+	if p == nil {
+		return
+	}
+	if s.Models != nil {
+		fail("%s.profiles: not supported together with models", at)
+	}
+	if expr, ok := strings.CutPrefix(p.Key, "json:"); !ok {
+		fail("%s.profiles.key: %q: want json:<expression>", at, p.Key)
+	} else if _, err := gojq.Parse(expr); err != nil {
+		fail("%s.profiles.key: %v", at, err)
+	}
+	if len(p.Rules) == 0 {
+		fail("%s.profiles.rules: at least one rule is required", at)
+	}
+	if p.IdleMiB < 0 {
+		fail("%s.profiles.idle_mib: must not be negative", at)
+	}
+	if p.IdleMiB > 0 && len(p.Jobs) == 0 {
+		fail("%s.profiles.idle_mib: needs profiles.jobs (which requests are jobs)", at)
+	}
+	for i := range p.Jobs {
+		m := &p.Jobs[i]
+		m.Method = strings.ToUpper(m.Method)
+		switch {
+		case m.Method == "" && m.Path == "":
+			fail("%s.profiles.jobs[%d]: needs method, path or both", at, i)
+		case m.Path != "" && !strings.HasPrefix(m.Path, "/"):
+			fail("%s.profiles.jobs[%d].path: must start with /", at, i)
+		}
+	}
+	names := map[string]bool{}
+	for i, r := range p.Rules {
+		switch {
+		case r.Name == "":
+			fail("%s.profiles.rules[%d].name: required", at, i)
+		case names[r.Name]:
+			fail("%s.profiles.rules[%d].name: %q used twice", at, i, r.Name)
+		}
+		names[r.Name] = true
+		if r.VRAMMiB <= 0 {
+			fail("%s.profiles.rules[%d].vram_mib: must be positive", at, i)
+		}
+		if len(r.Within) == 0 {
+			fail("%s.profiles.rules[%d].within: at least one file is required", at, i)
+		}
+	}
 }
 
 func (s *Service) validatePassthrough(at string, fail func(string, ...any)) {

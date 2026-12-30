@@ -12,6 +12,17 @@
         "matcher": "manual|auto"
       }
     ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "command": "arc hook codex",
+            "type": "command"
+          }
+        ],
+        "matcher": "^Bash$"
+      }
+    ],
     "PreCompact": [
       {
         "hooks": [
@@ -22,6 +33,17 @@
           }
         ],
         "matcher": "manual|auto"
+      }
+    ],
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "command": "arc hook codex",
+            "type": "command"
+          }
+        ],
+        "matcher": "^apply_patch$"
       }
     ],
     "SessionStart": [
