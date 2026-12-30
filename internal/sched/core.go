@@ -28,6 +28,16 @@ const MaxRetryAfter = 10 * time.Minute
 // if it never will.
 const NeverFitsHold = 5 * time.Second
 
+// UnfreeableHold is how long a queued head request must stay blocked solely by
+// unfreeable VRAM (residual VRAM on stopped non-parked units, or pinned-unit
+// usage above its capped peak) with no active/starting/unloading/backoff unit
+// in the way before tryHead discounts that unfreeable excess (gpusched-of5).
+// Strictly greater than both NeverFitsHold (5 s) and app.DefaultReconcileEvery
+// (5 s), so true 507 rejections fire first, departing Ollama runners (~1 s)
+// finish freeing memory, and externally started containers are reconciled as
+// Loaded before the hold expires.
+const UnfreeableHold = 6 * time.Second
+
 // jobHistory is how many finished job durations the rolling mean covers.
 const jobHistory = 8
 
@@ -142,6 +152,18 @@ type queued struct {
 	// neverSince: since when the request has been unable to ever fit with no
 	// unload in progress (zero = it can fit, or an unload is running).
 	neverSince time.Time
+	// stuckSince: since when this head request has been blocked solely by
+	// unfreeable VRAM (stopped non-parked units or pinned usage above
+	// pinnedUsed) with no other unit active, starting, unloading, in grace, or
+	// in eviction backoff (gpusched-of5). stuckMiB records the unfreeable
+	// excess at that point so any subsequent growth restarts the hold.
+	stuckSince time.Time
+	stuckMiB   int
+}
+
+func (q *queued) clearStuck() {
+	q.stuckSince = time.Time{}
+	q.stuckMiB = 0
 }
 
 // Core is the scheduler's decision logic: no goroutines, no I/O, no clock.
@@ -213,6 +235,50 @@ func (c *Core) capPeak(u *unitState, p int, s VRAMSnapshot) int {
 		return capa
 	}
 	return p
+}
+
+// unfreeableExcess is VRAM held by other units that neither capPeak nor
+// eviction can account for: non-pinned stopped (non-parked) units, plus any
+// pinned-unit usage above what pinnedUsed capped (gpusched-of5).
+func (c *Core) unfreeableExcess(u *unitState, s VRAMSnapshot) int {
+	stopped, actualPinned := 0, 0
+	for _, name := range c.order {
+		o := c.units[name]
+		if o == u {
+			continue
+		}
+		if o.cfg.Pin {
+			actualPinned += used(o, s)
+		} else if o.phase == Stopped && !o.parked {
+			stopped += used(o, s)
+		}
+	}
+	return stopped + max(0, actualPinned-c.pinnedUsed(u, s))
+}
+
+// hasActiveBlocker reports whether any unit other than u is currently running,
+// starting (non-abortable), unloading, protected by busy.grace against prio,
+// or waiting out a failed-unload backoff with VRAM still held.
+func (c *Core) hasActiveBlocker(u *unitState, now time.Time, prio config.Priority, s VRAMSnapshot) bool {
+	for _, name := range c.order {
+		o := c.units[name]
+		if o == u {
+			continue
+		}
+		switch {
+		case o.phase == Unloading:
+			return true
+		case o.phase == Starting && !o.abortable():
+			return true
+		case o.phase == Loaded && o.active():
+			return true
+		case o.phase == Loaded && o.busy(now) && prio == config.Batch:
+			return true
+		case !o.cfg.Pin && now.Before(o.skipUntil) && used(o, s) > 0:
+			return true
+		}
+	}
+	return false
 }
 
 func (u *unitState) busy(now time.Time) bool {
@@ -704,6 +770,7 @@ func (c *Core) Evaluate(now time.Time, s VRAMSnapshot) []Decision {
 			kept = append(kept, q)
 			continue
 		}
+		q.clearStuck()
 		if c.tryBackfill(q, u, head, now, s) {
 			continue
 		}
@@ -870,11 +937,29 @@ func (c *Core) admit(q *queued, u *unitState, now time.Time, need, room int) {
 // together with every possible eviction, makes the head fit.
 func (c *Core) tryHead(q *queued, u *unitState, now time.Time, s VRAMSnapshot) bool {
 	if u.phase == Unloading {
+		q.clearStuck()
 		return false
 	}
-	need, room := c.need(u, q, now, s), c.headroom(now, s)
+	need, realRoom := c.need(u, q, now, s), c.headroom(now, s)
+	room := realRoom
+	if u.phase == Loaded && need == 0 {
+		// If foreign VRAM grew while u was already loaded so that u alone
+		// exceeds capacity less capped pinned usage, headroom is negative
+		// solely by u's own excess. Discount that excess so u still evicts
+		// other idle units and waits for busy ones (and for departing models
+		// on pinned units), but does not deadlock once it is the sole consumer
+		// (gpusched-of5).
+		capa := c.capacity(s)
+		if pinned := c.pinnedUsed(u, s); u.cfg.VRAMMiB <= s.TotalMiB-c.reserveMiB-pinned {
+			capa -= pinned
+		}
+		if capa > 0 && used(u, s) > capa {
+			room += used(u, s) - capa
+		}
+	}
 	if need <= room {
-		c.admit(q, u, now, need, room)
+		q.clearStuck()
+		c.admit(q, u, now, need, realRoom)
 		return true
 	}
 	// Memory already on its way back from unloads in progress.
@@ -885,6 +970,7 @@ func (c *Core) tryHead(q *queued, u *unitState, now time.Time, s VRAMSnapshot) b
 		}
 	}
 	if need <= room+pending {
+		q.clearStuck()
 		return false // wait for those unloads
 	}
 	prio := q.class(now)
@@ -908,7 +994,32 @@ func (c *Core) tryHead(q *queued, u *unitState, now time.Time, s VRAMSnapshot) b
 		}
 	}
 	if need > room+pending+graceGain+evictGain {
-		return false // even ending every grace and evicting everything is not enough: wait
+		// If nothing else can free memory or is running, and only steady-state
+		// unfreeable VRAM (residual on stopped non-parked units, or pinned
+		// usage above pinnedUsed) separates u from fitting, hold for
+		// UnfreeableHold before discounting it so transient departing models
+		// and the reconcile window are never bypassed (gpusched-of5).
+		unfreeable := c.unfreeableExcess(u, s)
+		if pending > 0 || unfreeable <= 0 || c.hasActiveBlocker(u, now, prio, s) ||
+			c.neverFits(u, q.upgrade, q.light, q.peak, s) != nil ||
+			need > room+graceGain+evictGain+unfreeable {
+			q.clearStuck()
+			return false
+		}
+		if q.stuckSince.IsZero() || unfreeable > q.stuckMiB {
+			q.stuckSince = now
+			q.stuckMiB = unfreeable
+			return false
+		}
+		if unfreeable < q.stuckMiB {
+			q.stuckMiB = unfreeable
+		}
+		if now.Before(q.stuckSince.Add(UnfreeableHold)) {
+			return false
+		}
+		room += unfreeable
+	} else {
+		q.clearStuck()
 	}
 	lru := func(us []*unitState) {
 		sort.SliceStable(us, func(i, j int) bool { return us[i].lastUsed.Before(us[j].lastUsed) })
@@ -921,13 +1032,15 @@ func (c *Core) tryHead(q *queued, u *unitState, now time.Time, s VRAMSnapshot) b
 		if c.reserved(o, now, s) <= used(o, s) {
 			continue // ending its grace frees nothing; it may still be evicted
 		}
+		delta := c.reserved(o, now, s) - used(o, s)
 		c.out = append(c.out, Decision{Kind: DecideEndGrace, Unit: o.cfg.Name, For: u.cfg.Name,
-			NeedMiB: need, HeadroomMiB: room, UsedMiB: used(o, s)})
-		room += c.reserved(o, now, s) - used(o, s)
+			NeedMiB: need, HeadroomMiB: realRoom, UsedMiB: used(o, s)})
+		room += delta
+		realRoom += delta
 		o.lastEnd = time.Time{} // grace over: reserves used(o) from now on
 	}
 	if need <= room {
-		c.admit(q, u, now, need, room)
+		c.admit(q, u, now, need, realRoom)
 		return true
 	}
 	if need <= room+pending {
@@ -952,11 +1065,14 @@ func (c *Core) tryHead(q *queued, u *unitState, now time.Time, s VRAMSnapshot) b
 		gain += c.evictGain(cands[pick], now, s)
 		pick++
 	}
+	if pick > 0 {
+		q.clearStuck()
+	}
 	for _, o := range cands[:pick] {
 		o.phase = Unloading
 		o.lastEnd = time.Time{} // a failed unload leaves it idle, not back in grace
 		c.out = append(c.out, Decision{Kind: DecideUnload, Unit: o.cfg.Name, Reason: "evict",
-			For: u.cfg.Name, NeedMiB: need, HeadroomMiB: room, UsedMiB: used(o, s)})
+			For: u.cfg.Name, NeedMiB: need, HeadroomMiB: realRoom, UsedMiB: used(o, s)})
 	}
 	return false
 }
@@ -1020,6 +1136,9 @@ func (c *Core) NextWake(now time.Time) time.Time {
 		}
 		if !q.neverSince.IsZero() {
 			consider(q.neverSince.Add(NeverFitsHold))
+		}
+		if !q.stuckSince.IsZero() {
+			consider(q.stuckSince.Add(UnfreeableHold))
 		}
 		if q.prio == config.Batch {
 			consider(q.arrived.Add(AgeToInteractive))
