@@ -155,8 +155,15 @@ type queued struct {
 	// stuckSince: since when this head request has been blocked solely by
 	// unfreeable VRAM (stopped non-parked units or pinned usage above
 	// pinnedUsed) with no other unit active, starting, unloading, in grace, or
-	// in eviction backoff (gpusched-of5).
+	// in eviction backoff (gpusched-of5). stuckMiB records the unfreeable
+	// excess at that point so any subsequent growth restarts the hold.
 	stuckSince time.Time
+	stuckMiB   int
+}
+
+func (q *queued) clearStuck() {
+	q.stuckSince = time.Time{}
+	q.stuckMiB = 0
 }
 
 // Core is the scheduler's decision logic: no goroutines, no I/O, no clock.
@@ -763,7 +770,7 @@ func (c *Core) Evaluate(now time.Time, s VRAMSnapshot) []Decision {
 			kept = append(kept, q)
 			continue
 		}
-		q.stuckSince = time.Time{}
+		q.clearStuck()
 		if c.tryBackfill(q, u, head, now, s) {
 			continue
 		}
@@ -930,7 +937,7 @@ func (c *Core) admit(q *queued, u *unitState, now time.Time, need, room int) {
 // together with every possible eviction, makes the head fit.
 func (c *Core) tryHead(q *queued, u *unitState, now time.Time, s VRAMSnapshot) bool {
 	if u.phase == Unloading {
-		q.stuckSince = time.Time{}
+		q.clearStuck()
 		return false
 	}
 	need, realRoom := c.need(u, q, now, s), c.headroom(now, s)
@@ -951,7 +958,7 @@ func (c *Core) tryHead(q *queued, u *unitState, now time.Time, s VRAMSnapshot) b
 		}
 	}
 	if need <= room {
-		q.stuckSince = time.Time{}
+		q.clearStuck()
 		c.admit(q, u, now, need, realRoom)
 		return true
 	}
@@ -963,7 +970,7 @@ func (c *Core) tryHead(q *queued, u *unitState, now time.Time, s VRAMSnapshot) b
 		}
 	}
 	if need <= room+pending {
-		q.stuckSince = time.Time{}
+		q.clearStuck()
 		return false // wait for those unloads
 	}
 	prio := q.class(now)
@@ -996,19 +1003,23 @@ func (c *Core) tryHead(q *queued, u *unitState, now time.Time, s VRAMSnapshot) b
 		if pending > 0 || unfreeable <= 0 || c.hasActiveBlocker(u, now, prio, s) ||
 			c.neverFits(u, q.upgrade, q.light, q.peak, s) != nil ||
 			need > room+graceGain+evictGain+unfreeable {
-			q.stuckSince = time.Time{}
+			q.clearStuck()
 			return false
 		}
-		if q.stuckSince.IsZero() {
+		if q.stuckSince.IsZero() || unfreeable > q.stuckMiB {
 			q.stuckSince = now
+			q.stuckMiB = unfreeable
 			return false
+		}
+		if unfreeable < q.stuckMiB {
+			q.stuckMiB = unfreeable
 		}
 		if now.Before(q.stuckSince.Add(UnfreeableHold)) {
 			return false
 		}
 		room += unfreeable
 	} else {
-		q.stuckSince = time.Time{}
+		q.clearStuck()
 	}
 	lru := func(us []*unitState) {
 		sort.SliceStable(us, func(i, j int) bool { return us[i].lastUsed.Before(us[j].lastUsed) })
@@ -1055,7 +1066,7 @@ func (c *Core) tryHead(q *queued, u *unitState, now time.Time, s VRAMSnapshot) b
 		pick++
 	}
 	if pick > 0 {
-		q.stuckSince = time.Time{}
+		q.clearStuck()
 	}
 	for _, o := range cands[:pick] {
 		o.phase = Unloading

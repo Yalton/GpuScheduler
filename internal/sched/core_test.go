@@ -1515,6 +1515,40 @@ func TestNoDeadlockWhenPeakExceedsCapacityAndNothingToEvict(t *testing.T) {
 		_ = id
 	})
 
+	t.Run("unfreeable growth restarts hold", func(t *testing.T) {
+		// Head is already holding on 25 MiB residual when a stopped service
+		// allocates 18 GiB at t0+5s. The hold must restart from t0+5s so the
+		// new allocation still gets the full reconcile window.
+		units := []UnitConfig{
+			{Name: "comfyui", VRAMMiB: 23400, QueueTimeout: 0, Grace: time.Minute},
+			{Name: "stray", VRAMMiB: 2000, QueueTimeout: 0, Grace: 0},
+			{Name: "acestep", VRAMMiB: 18800, QueueTimeout: 0, Grace: 0},
+		}
+		c := NewCore(reserveMiB, units)
+		c.SetRunning(t0, "comfyui", true)
+		snap := VRAMSnapshot{TotalMiB: totalMiB, ForeignMiB: 1357, UsedMiB: map[string]int{"comfyui": 10066, "stray": 25}}
+
+		if _, rej := c.Enqueue(t0, snap, Request{Service: "comfyui", Priority: config.Batch}); rej != nil {
+			t.Fatalf("enqueue: %v", rej)
+		}
+		if ds := c.Evaluate(t0, snap); len(ds) != 0 {
+			t.Fatalf("at t0: decisions = %+v, want hold", ds)
+		}
+		// At t0+5s, acestep allocates 18 GiB externally while still Stopped.
+		tGrow := t0.Add(5 * time.Second)
+		snap.UsedMiB["acestep"] = 18000
+		if ds := c.Evaluate(tGrow, snap); len(ds) != 0 {
+			t.Fatalf("at tGrow: decisions = %+v, want restarted hold", ds)
+		}
+		if wake := c.NextWake(tGrow); !wake.Equal(tGrow.Add(UnfreeableHold)) {
+			t.Fatalf("NextWake = %v, want +%v from tGrow", wake.Sub(tGrow), UnfreeableHold)
+		}
+		// Original t0 + UnfreeableHold must NOT admit into the new 18 GiB allocation.
+		if ds := c.Evaluate(t0.Add(UnfreeableHold), snap); len(ds) != 0 {
+			t.Fatalf("at original hold expiry: decisions = %+v, want still holding", ds)
+		}
+	})
+
 	t.Run("permanent pinned excess above vram_mib evicts idle then admits", func(t *testing.T) {
 		for _, pinnedMiB := range []int{625, 660} {
 			t.Run(fmt.Sprintf("ollama_%d_mib", pinnedMiB), func(t *testing.T) {
