@@ -9,5 +9,8 @@
     "push_main": "owner",
     "merge": "pr",
     "default_branch": "main"
+  },
+  "beads": {
+    "database": "gpusched"
   }
 }
