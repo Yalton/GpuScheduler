@@ -22,21 +22,30 @@ import (
 // gpusched-j2w: trial jobs at a resolution the service no longer accepts left
 // a learned peak of 22650 MiB. With the deployed rules, a job that names its
 // resolution reserves that resolution's peak: the idle dictation model stays
-// loaded and can run beside the job. Without the field, the service's own
-// peak holds and the dictation model makes room. The sizes are those of
-// mlbox on 2027-01-01.
+// loaded and can run beside the job, unless long clips raised its own learned
+// peak above what is left. Without the field, the service's own peak holds and
+// the dictation model makes room. The sizes are those seen on mlbox in
+// December 2026 and January 2027; the idle Ollama server holds 432 MiB or none.
 func TestDeployedTrellisJobKeepsDictationLoaded(t *testing.T) {
 	c, err := config.Load("../../deploy/mlbox/gpusched.yaml")
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
-		resolution string
-		evicts     bool
-	}{{"512", false}, {"1024", false}, {"", true}} {
-		t.Run("resolution "+tc.resolution, func(t *testing.T) {
+		name, resolution string
+		ollama, parakeet int // held by the Ollama server; parakeet's learned peak
+		evicts, dictates bool
+	}{
+		{"512", "512", 432, 3198, false, true},
+		{"1024", "1024", 432, 3198, false, true},
+		{"1024 after long clips", "1024", 0, 7160, false, true},
+		{"1024 after long clips, Ollama holds memory", "1024", 432, 7160, false, false},
+		{"1024 after a very long clip", "1024", 0, 9266, false, false},
+		{"no resolution", "", 432, 3198, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			var mu sync.Mutex
-			snap := sched.VRAMSnapshot{TotalMiB: 24564, ForeignMiB: 527, UsedMiB: map[string]int{"ollama": 432, "parakeet": 3198}}
+			snap := sched.VRAMSnapshot{TotalMiB: 24564, ForeignMiB: 534, UsedMiB: map[string]int{"ollama": tc.ollama, "parakeet": 3198}}
 			use := func(unit string, mib int) {
 				mu.Lock()
 				defer mu.Unlock()
@@ -64,6 +73,7 @@ func TestDeployedTrellisJobKeepsDictationLoaded(t *testing.T) {
 			b.SetRunning("ollama", true)
 			b.SetRunning("parakeet", true)
 			b.SetLearnedPeak("trellis", 22650)
+			b.SetLearnedPeak("parakeet", tc.parakeet)
 
 			dictated := false
 			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -74,7 +84,7 @@ func TestDeployedTrellisJobKeepsDictationLoaded(t *testing.T) {
 					return
 				}
 				// Dictation while the job runs.
-				ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+				ctx, cancel := context.WithTimeout(r.Context(), time.Second)
 				defer cancel()
 				if tk, err := b.Admit(ctx, sched.Request{Service: "parakeet", Priority: config.Interactive}); err == nil {
 					dictated = true
@@ -110,8 +120,8 @@ func TestDeployedTrellisJobKeepsDictationLoaded(t *testing.T) {
 			if got := unloads.Load() > 0; got != tc.evicts {
 				t.Errorf("dictation model unloaded: %v, want %v", got, tc.evicts)
 			}
-			if dictated == tc.evicts {
-				t.Errorf("dictation ran beside the job: %v", dictated)
+			if dictated != tc.dictates {
+				t.Errorf("dictation ran beside the job: %v, want %v", dictated, tc.dictates)
 			}
 		})
 	}

@@ -324,9 +324,13 @@ services:
       jobs: [{ method: POST, path: /v1/image-to-3d }]
       idle_mib: 600
       # A request without the field (trellis-api then runs 1024) or with
-      # another value reserves the service's own peak. 16000 for 1024 is above
-      # every job seen and still leaves the 7000 a parakeet job reserves, so
-      # dictation can run beside it.
+      # another value reserves the service's own peak. 16000 for 1024 is 260
+      # above the highest job seen. It leaves about 7520 MiB, or 7090 while the
+      # idle Ollama server holds 432: room for parakeet (dictation), not for
+      # whisper as well. Parakeet reserves 7000, or its learned peak if higher:
+      # 7060-7160 after long clips, so it may wait while Ollama holds its 432,
+      # and 9266 once, which waits for the job. A clip that grows that far while
+      # admitted at 7000 can run the card out of memory.
       key: form:resolution
       rules:
         - { name: trellis-512, vram_mib: 8000, within: ["512"] }
