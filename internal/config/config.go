@@ -245,10 +245,11 @@ type Models struct {
 // Profiles reserves less for a job of a service that runs workloads of very
 // different sizes in one process (ComfyUI: a Qwen-Image job needs about
 // 10 GB, a Wan video job the whole GPU). Key is evaluated on the request
-// body and yields the files the job will load (strings, or arrays of them).
-// The first rule whose Within lists every one of them gives the job's peak;
-// a body that yields no files, or any file no rule lists, gets the service's
-// own peak, so an unknown workload is never under-reserved.
+// body and yields the values that tell the jobs apart: the files a JSON
+// workflow will load (strings, or arrays of them), or a form field such as a
+// resolution. The first rule whose Within lists every one of them gives the
+// job's peak; a body that yields no values, or any value no rule lists, gets
+// the service's own peak, so an unknown workload is never under-reserved.
 //
 // Jobs lists the requests that submit work (ComfyUI: POST /prompt). With it,
 // every other request (status polls, the web UI, uploads, /free) and every
@@ -257,10 +258,31 @@ type Models struct {
 // longer clears the GPU for a Wan job nobody submitted. Without Jobs (or
 // with IdleMiB 0), they get the service's own peak as before.
 type Profiles struct {
-	Key     string    `yaml:"key"` // json:<jq expression> into the request body
+	Key     string    `yaml:"key"` // json:<jq expression> or form:<field> into the request body
 	Rules   []Profile `yaml:"rules"`
 	Jobs    []Matcher `yaml:"jobs"`
 	IdleMiB int       `yaml:"idle_mib"`
+}
+
+// FormField is the field name of a form:<field> key, or "" for another key.
+func (p *Profiles) FormField() string {
+	if f, ok := strings.CutPrefix(p.Key, "form:"); ok {
+		return f
+	}
+	return ""
+}
+
+// JSONExpr compiles the expression of a json:<expression> key.
+func (p *Profiles) JSONExpr() (*gojq.Code, error) {
+	expr, ok := strings.CutPrefix(p.Key, "json:")
+	if !ok {
+		return nil, fmt.Errorf("%q: want json:<expression> or form:<field>", p.Key)
+	}
+	q, err := gojq.Parse(expr)
+	if err != nil {
+		return nil, err
+	}
+	return gojq.Compile(q)
 }
 
 type Profile struct {
@@ -516,10 +538,10 @@ func (s *Service) validateProfiles(at string, fail func(string, ...any)) {
 		fail("%s.profiles: not supported together with models", at)
 	}
 	if len(p.Rules) > 0 || p.Key != "" {
-		if expr, ok := strings.CutPrefix(p.Key, "json:"); !ok {
-			fail("%s.profiles.key: %q: want json:<expression>", at, p.Key)
-		} else if _, err := gojq.Parse(expr); err != nil {
-			fail("%s.profiles.key: %v", at, err)
+		if p.FormField() == "" {
+			if _, err := p.JSONExpr(); err != nil {
+				fail("%s.profiles.key: %v", at, err)
+			}
 		}
 	}
 	if len(p.Rules) == 0 && p.IdleMiB == 0 {
@@ -554,7 +576,7 @@ func (s *Service) validateProfiles(at string, fail func(string, ...any)) {
 			fail("%s.profiles.rules[%d].vram_mib: must be positive", at, i)
 		}
 		if len(r.Within) == 0 {
-			fail("%s.profiles.rules[%d].within: at least one file is required", at, i)
+			fail("%s.profiles.rules[%d].within: at least one value is required", at, i)
 		}
 	}
 }

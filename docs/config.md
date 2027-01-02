@@ -34,6 +34,7 @@ are Go durations (`30s`, `2m`, `1h`) or `0`.
 | `vram_mib` | 0 (unknown) | Floor and initial guess for the peak. A higher learned peak wins |
 | `priority` | `interactive` | `interactive` or `batch`. Interactive requests are served first |
 | `pin` | `false` | Never evict this service |
+| `profiles` | none | Smaller reservations for some of the jobs of one service, by request body; see below |
 | `keep_loaded` | `false` | Keep this service loaded while nothing else needs its VRAM: `true`, or a mapping; see below |
 | `queue_timeout` | `defaults.queue_timeout` | Per-service queue wait; `0` = no deadline |
 | `idle_stop_after` | `defaults.idle_stop_after` | Per-service idle stop |
@@ -138,6 +139,31 @@ request may be GPU work, list the light ones yourself, for example
 
 Check an expression against the live service first:
 `curl -s host:port/queue | jq '(.queue_running + .queue_pending) | length > 0'`.
+
+## Profiles (per-job reservations)
+
+For a service whose jobs differ a lot in size. A request that matches a rule
+reserves the rule's `vram_mib`; any other job reserves the service's own peak.
+
+| Field | Meaning |
+|---|---|
+| `key` | What in the request body tells the jobs apart: `json:<jq expression>` yielding strings, or `form:<field>` for a field of a `multipart/form-data` or URL-encoded form |
+| `rules` | List of `name`, `vram_mib` and `within`. The first rule whose `within` lists every value the key yields applies. Values are compared as exact strings |
+| `jobs` | Which requests submit work, as `method` and `path` matchers |
+| `idle_mib` | What every request that is not in `jobs` reserves (needs `jobs`) |
+
+```yaml
+image-to-3d:
+  vram_mib: 22000
+  profiles:
+    key: form:resolution
+    rules:
+      - { name: small, vram_mib: 8000, within: ["512"] }
+      - { name: large, vram_mib: 16000, within: ["1024"] }
+```
+
+A body without the field, over 16 MiB, or cut off matches no rule. Rule values
+are not corrected by learning, so set them above the highest peak measured.
 
 ## Models block (Ollama)
 

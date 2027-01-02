@@ -309,8 +309,10 @@ services:
     # Measured 2026-12-18 (nvidia-smi, 0.25-0.5 s samples, minus other
     # processes): resolution 512 about 3.9 GB, 1024 12.6-14.2 GB depending on
     # the image. 1536 ran out of memory on this card, so trellis-api's mlbox
-    # override accepts 512 and 1024 only. Requests are multipart, so profiles
-    # cannot key on resolution; reserve the 1024 worst case plus margin.
+    # override accepts 512 and 1024 only. Peaks gpusched saw since then: 512
+    # 4104 MiB (2 jobs), 1024 5292-15740 MiB (5 jobs). The learned peak is
+    # 22650, from the 1536 trials, and stays until 20 later jobs push it out;
+    # the profiles below keep it from clearing the GPU (gpusched-j2w).
     vram_mib: 16000
     priority: batch
     busy: { grace: 60s }
@@ -321,6 +323,18 @@ services:
     profiles:
       jobs: [{ method: POST, path: /v1/image-to-3d }]
       idle_mib: 600
+      # A request without the field (trellis-api then runs 1024) or with
+      # another value reserves the service's own peak. 16000 for 1024 is 260
+      # above the highest job seen. It leaves about 7520 MiB, or 7090 while the
+      # idle Ollama server holds 432: room for parakeet (dictation), not for
+      # whisper as well. Parakeet reserves 7000, or its learned peak if higher:
+      # 7060-7160 after long clips, so it may wait while Ollama holds its 432,
+      # and 9266 once, which waits for the job. A clip that grows that far while
+      # admitted at 7000 can run the card out of memory.
+      key: form:resolution
+      rules:
+        - { name: trellis-512, vram_mib: 8000, within: ["512"] }
+        - { name: trellis-1024, vram_mib: 16000, within: ["1024"] }
     passthrough: [{ method: GET }]
     unload: [stop]
 
