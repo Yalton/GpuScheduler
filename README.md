@@ -2,7 +2,7 @@
 
 gpusched is a reverse proxy that sits in front of the services on your GPU. It starts a service only when its VRAM fits, unloads idle services (least recently used first) to make room, and queues the request when nothing can be freed. It never interrupts a running job.
 
-```
+```text
 clients ──> gpusched (one listener per service)
               │  admission, queue, eviction
               ├──> lifecycle drivers: docker | compose | systemd | command | none
