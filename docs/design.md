@@ -283,10 +283,15 @@ those polls directly from the proxy while the unit is stopped (not running,
 starting, or parked), avoiding an unwanted cold start (gpusched-7x0). Once
 the unit is running or parked, the same requests pass through to the upstream.
 
-The key yields strings or arrays of strings. The first rule whose `within`
-lists every one of them gives the job's peak. A body that yields nothing,
-is not JSON, is over 16 MiB, or names any file no rule lists gets the
-service's own peak, so an unknown workload is never under-reserved. Light
+The key is `json:<jq expression>`, which yields strings or arrays of strings,
+or `form:<field>`, which yields the values of that field in a
+`multipart/form-data` or URL-encoded body (`form:resolution` for an
+image-to-3D upload whose resolution decides the memory). The first rule whose
+`within` lists every value gives the job's peak; values are compared as exact
+strings. A body that yields nothing, is not of the key's type or is cut off,
+is over 16 MiB, has a file under the field's name, or names any value no rule
+lists gets the service's own peak, so an unknown workload is never
+under-reserved. Light
 and upgraded requests are not matched. Not with `models`.
 
 A unit remembers the peak of the jobs admitted since it was last idle (its
